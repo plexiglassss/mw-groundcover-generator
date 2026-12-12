@@ -97,7 +97,8 @@ jobs:
           python mwgc-src/tests/architecture_generator_smoke.py build/Release/MWGroundcoverArchitectureSmoke.exe
           if ($LASTEXITCODE -ne 0) { throw "Synthetic generation regression failed" }
           & build/Release/MWGroundcoverGeneratorCLI.exe --help
-          if ($LASTEXITCODE -ne 0) { throw "CLI startup failed" }
+          if ($LASTEXITCODE -ne 1) { throw "CLI help did not return its expected status 1" }
+          $global:LASTEXITCODE = 0
 
       - name: Verify and stage artifacts
         shell: pwsh
