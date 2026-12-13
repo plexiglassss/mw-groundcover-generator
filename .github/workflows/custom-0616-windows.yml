@@ -103,6 +103,11 @@ jobs:
           New-Item -ItemType Directory -Force artifact | Out-Null
           Copy-Item build/Release/MWGroundcoverGenerator.exe artifact/
           Copy-Item build/Release/MWGroundcoverGeneratorCLI.exe artifact/
+          New-Item -ItemType Directory -Force artifact/Dependency-Licences | Out-Null
+          Get-ChildItem build/vcpkg_installed/x64-windows-static/share -Directory | ForEach-Object {
+            $notice = Join-Path $_.FullName 'copyright'
+            if (Test-Path -LiteralPath $notice) { Copy-Item -LiteralPath $notice -Destination (Join-Path artifact/Dependency-Licences ($_.Name + '.txt')) }
+          }
           git archive --format=tar --output=artifact/MWGroundcoverGenerator-0.6.16-Source.tar HEAD src tests CMakeLists.txt vcpkg.json README.md CHANGELOG.md LICENCE.txt THIRD_PARTY_NOTICES.md ArchitectureClearanceRegression.cpp UnicodePathRegression.cpp .github/workflows/custom-0616-windows.yml
           if ($LASTEXITCODE -ne 0) { throw 'Matching source archive failed' }
           python -c "import lzma,pathlib; p=pathlib.Path('artifact/MWGroundcoverGenerator-0.6.16-Source.tar'); p.with_suffix('.tar.xz').write_bytes(lzma.compress(p.read_bytes(),preset=9)); p.unlink()"

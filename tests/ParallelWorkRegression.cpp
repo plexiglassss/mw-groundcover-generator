@@ -143,18 +143,27 @@ void exceptionAndReuse(unsigned workers) {
 void pauseResume(unsigned workers) {
     ParallelWork pool(workers);
     WriteControl control;
-    std::atomic<unsigned> completed{0};
+    std::atomic<unsigned> entered{0},completed{0};
+    std::atomic<bool> release{false};
     AsyncRun run(control,[&] {
-        pool.run(1024,[&](std::size_t) { std::this_thread::sleep_for(100us); ++completed; });
-    });
-    await([&] { return completed.load()>=16; },"pause run did not start");
+        pool.run(1024,[&](std::size_t) {
+            ++entered;
+            while (!release.load()) std::this_thread::sleep_for(1ms);
+            ++completed;
+        });
+    },&release);
+    // Hold exactly one pure operation per worker until Pause is requested.
+    // After Resume there is no per-item sleep: coarse Windows timer ticks
+    // must not turn 1024 tiny sleeps into a false join/watchdog failure.
+    await([&] { return entered.load()==workers; },"pause run did not start");
     control.togglePause();
-    await([&] { return control.state()==WriteControl::State::Paused; },"pause was not acknowledged");
-    // Workers finish their current pure operation before reaching a checkpoint.
+    release=true;
+    await([&] {
+        return control.state()==WriteControl::State::Paused && completed.load()>=workers;
+    },"pause was not acknowledged");
+    // Only the in-flight operations may finish before the next checkpoint.
     std::this_thread::sleep_for(20ms);
-    const auto atPause=completed.load();
-    std::this_thread::sleep_for(20ms);
-    require(completed==atPause && completed<1024,"work continued while paused");
+    require(completed==workers && entered==workers,"work continued while paused");
     control.togglePause();
     require(!run.join(),"resume produced an exception");
     require(completed==1024,"resume lost work");
