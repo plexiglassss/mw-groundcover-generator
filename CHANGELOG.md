@@ -1,6 +1,7 @@
 ## 0.6.17 - Plugin loading and object indexing
 
 - Keep explicitly configured groundcover-only providers out of world plugin loading, exterior reference resolution and blocker indexing. Preserve files registered as both content and groundcover, resolved provider precedence, original input order, and manual-list semantics without an explicit OpenMW configuration. Use file identity for output and separately loaded Regenerate/Fix target exclusions.
+- Disable groundcover-role exclusion conservatively if the legacy flat configuration parser cannot establish complete roles/providers (including configuration chains, data-local, relative/token paths or unhandled syntax). Retain selected world inputs and log the fallback; exact output/target exclusion still applies. Verify four actual Generator counterexamples against the previous baseline.
 - Preserve excluded files for placement-only STAT lookup when object-ID placements need model bounds. Skip their CELL/LAND/LTEX payloads and isolate their metadata from world collision definitions. Reuse metadata from already loaded world files.
 - Cache repeated blocker-base classification and model resolution within a bounded generation-local cache. Reuse the ordered const reference view instead of copying all reference objects for each cell. Keep per-reference transforms, scales, warnings, counters and final clearance unchanged.
 - Avoid redundant reader seeks only at already-consumed record/subrecord boundaries. Preserve overread checks and seeks over unread payloads; compare malformed-input observations against 0.6.16.

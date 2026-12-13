@@ -32,6 +32,14 @@ change input roles. Selected groundcover-only ESM dependencies are retained
 for object-ID placement definitions, while output/target self-dependencies are
 excluded.
 
+The importer retains its existing flat configuration parser. If a selected
+configuration uses role/provider features it cannot resolve fully, such as a
+configuration chain, `data-local`, relative/token paths or unhandled syntax,
+groundcover-role exclusion is disabled and the reason is logged. Selected
+plugins remain world inputs in that case, while exact output/target exclusion
+still applies. This conservative fallback preserves input coverage; the main
+groundcover-skipping speedup requires a supported explicit configuration.
+
 Object indexing also reuses classification and model lookup for repeated base
 IDs and reads the existing reference list without copying each cell's objects.
 The bounded cache is local to one generation. File reading avoids redundant

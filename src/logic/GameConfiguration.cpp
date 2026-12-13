@@ -65,6 +65,42 @@ fs::path getOpenMwCfgPath() {
     return fs::path();
 }
 
+namespace {
+// This detects when the existing flat parser is insufficient for excluding a
+// world input. It deliberately does not reinterpret or expand the imported
+// lists: uncertainty disables only the new exclusive-groundcover filter.
+bool supportsFlatPluginRoles(const std::string& original) {
+    auto line = original;
+    if (line.rfind("\xef\xbb\xbf", 0) == 0) line.erase(0, 3);
+    boost::trim(line);
+    if (line.empty() || line.front() == '#') return true;
+    const auto equals = line.find('=');
+    if (equals == std::string::npos) return false;
+    auto key = line.substr(0, equals);
+    auto value = line.substr(equals + 1);
+    boost::trim(key);
+    boost::trim(value);
+    if (key == "config" || key == "replace" || key == "data-local") return false;
+    if (key != "content" && key != "groundcover" && key != "data") return true;
+    // OpenMW trims option whitespace; the old parser does not. A BOM, spaced
+    // key/value or other spelling mismatch must not hide content membership.
+    if (original != key + "=" + value || value.empty() || value.find('\0') != std::string::npos)
+        return false;
+    if (key != "data") return value.find('"') == std::string::npos;
+    if (value.front() == '"') {
+        // The flat reader handles only one plain quoted path. OpenMW also
+        // supports & escapes and text after the closing quote.
+        if (value.size() < 2 || value.back() != '"'
+            || value.find('"', 1) != value.size() - 1 || value.find('&') != std::string::npos)
+            return false;
+        value = value.substr(1, value.size() - 2);
+    } else if (value.find('"') != std::string::npos) return false;
+    // OpenMW resolves relative paths against the configuration file and can
+    // expand special tokens. The legacy importer instead uses the process cwd.
+    return !value.empty() && openMwPathFromUtf8(value).is_absolute();
+}
+}
+
 OpenMwConfig loadOpenMwCfg(const std::filesystem::path& cfgPath) {
     std::vector<fs::path> dataPaths;
     std::vector<std::string> content;
@@ -73,8 +109,10 @@ OpenMwConfig loadOpenMwCfg(const std::filesystem::path& cfgPath) {
     // boost::property_tree doesn't support duplicate values
     std::string line;
     std::ifstream ifs(cfgPath, std::ios::in);
+    bool pluginRolesComplete = static_cast<bool>(ifs);
     while (std::getline(ifs, line)) {
         boost::trim_if(line, [](char c) { return c == '\r' || c == '\n'; });
+        if (!supportsFlatPluginRoles(line)) pluginRolesComplete = false;
 
         if (line.find("content=") == 0) {
             content.push_back(
@@ -91,10 +129,13 @@ OpenMwConfig loadOpenMwCfg(const std::filesystem::path& cfgPath) {
         }
     }
 
+    if (ifs.bad() || !ifs.eof()) pluginRolesComplete = false;
+
     return {
         .content = content,
         .groundCover = groundCover,
         .data = dataPaths,
+        .pluginRolesComplete = pluginRolesComplete,
     };
 }
 

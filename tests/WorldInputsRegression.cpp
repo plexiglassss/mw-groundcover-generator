@@ -86,6 +86,7 @@ int main() {
             for(const auto& name:config.groundCover)text<<"groundcover="<<name<<'\n';
         }
         const auto imported=prepareOpenMwImport(cfg,{});
+        require(loadOpenMwCfg(cfg).pluginRolesComplete,"ordinary absolute flat configuration retains safe role filtering");
         require(imported.loadOrder&&imported.loadOrder->get().size()==5&&!imported.allowManualAdd,"OpenMW import retains all rows for selecting targets");
         require(imported.loadOrder->getGroundcoverOnlyFiles()==std::vector<fs::path>{ground},"import retains groundcover provider roles independently of visible rows");
         require(imported.loadOrder->selectWorldInputs({output}).worldFiles==selected.worldFiles,"imported world selection matches direct config selection");
@@ -111,6 +112,7 @@ int main() {
                 <<"\ngroundcover="<<utf8(unicodeGround.filename())<<'\n';
         }
         const auto decoded=loadOpenMwCfg(unicodeCfg);
+        require(decoded.pluginRolesComplete,"ordinary Unicode configuration retains safe role filtering");
         require(decoded.data==std::vector<fs::path>{unicodeData},"configured UTF-8 data directory is decoded as native filesystem path");
         const auto unicodeResolved=resolveOpenMwPluginInputs(decoded);
         require(unicodeResolved.allFiles==std::vector<fs::path>{unicodeWorld,unicodeGround},"configured UTF-8 plugin names resolve without the Windows ANSI code page");
@@ -121,6 +123,53 @@ int main() {
         require(unicodeImport.loadOrder->get().size()==2
             &&unicodeImport.loadOrder->get()[1]->fileName==utf8(unicodeGround.filename()),"imported Unicode plugin display names remain UTF-8");
         require(unicodeImport.loadOrder->selectWorldInputs().worldFiles==std::vector<fs::path>{unicodeWorld},"Unicode role selection survives import snapshots");
+
+        // These are valid OpenMW role/provider contexts that the old flat
+        // importer does not compose. Keep its visible import list unchanged,
+        // but never turn incomplete membership into destructive exclusion.
+        std::string flat;
+        for(const auto& path:config.data)flat+="data=\""+utf8(path)+"\"\n";
+        for(const auto& name:config.content)flat+="content="+name+'\n';
+        for(const auto& name:config.groundCover)flat+="groundcover="+name+'\n';
+        const auto child=root/"child",local=root/"role-local";
+        fs::create_directories(child);touch(local/"decorations.esp");
+        {std::ofstream childCfg(child/"openmw.cfg");childCfg<<"content=decorations.esp\n";}
+        const auto incomplete=[&](const std::string& name,const std::string& text) {
+            const auto path=root/(name+".cfg");
+            {std::ofstream configText(path,std::ios::binary);configText<<text;}
+            const auto parsed=loadOpenMwCfg(path);
+            require(!parsed.pluginRolesComplete,(name+": incomplete role context is detected").c_str());
+            const auto files=resolveOpenMwPluginInputs(parsed);
+            require(files.allFiles==resolveOpenMwPluginPaths(parsed),(name+": legacy import list and order are unchanged").c_str());
+            require(files.groundcoverOnlyFiles.empty(),(name+": no unproven exclusive groundcover role").c_str());
+            const auto kept=selectWorldInputFiles({world,ground,output},&parsed,{output});
+            require(kept.worldFiles==std::vector<fs::path>{world,ground}&&kept.excludedGroundcover.empty(),
+                (name+": uncertain selected content remains in world").c_str());
+            require(kept.excludedOutputOrTarget==std::vector<fs::path>{output}
+                &&kept.placementMetadataFiles==std::vector<fs::path>{output},
+                (name+": exact target exclusion remains independent").c_str());
+            const auto snapshot=prepareOpenMwImport(path,{});
+            require(snapshot.loadOrder->getGroundcoverOnlyFiles().empty(),
+                (name+": imported Fix and worker snapshots retain conservative roles").c_str());
+        };
+        incomplete("chain-content", "config=\""+utf8(child)+"\"\n"+flat);
+        incomplete("spaced-chain", flat+"  config = \""+utf8(child)+"\"  \n");
+        incomplete("replace-membership", "replace=groundcover\n"+flat);
+        incomplete("local-provider", flat+"data-local=\""+utf8(local)+"\"\n");
+        incomplete("spaced-content", flat+"  content = decorations.esp  \n");
+        incomplete("relative-provider", flat+"data=role-local\n");
+        incomplete("token-provider", flat+"data=?userdata?data\n");
+        incomplete("quoted-escape-provider", flat+"data=\""+utf8(local)+"&&suffix\"\n");
+        incomplete("quoted-trailing-text", flat+"data=\""+utf8(local)+"\" # provider\n");
+        incomplete("bom-content", std::string("\xef\xbb\xbf")+"content=decorations.esp\n"+flat);
+        const auto benign=root/"benign-options.cfg";
+        {std::ofstream text(benign);text<<"  # config=ignored\n# replace=content\n"<<flat<<"fallback-archive=example.bsa\n";}
+        const auto benignConfig=loadOpenMwCfg(benign);
+        require(benignConfig.pluginRolesComplete
+            &&selectWorldInputFiles({world,ground},&benignConfig).excludedGroundcover==std::vector<fs::path>{ground},
+            "comments and unrelated asset options do not disable the flat-config fast path");
+        require(!loadOpenMwCfg(root/"absent.cfg").pluginRolesComplete,"failed configuration open cannot establish roles");
+        require(!loadOpenMwCfg(root).pluginRolesComplete,"configuration read failure cannot establish roles");
 
         bool cancelled=false;unsigned visits=0;
         try {resolveOpenMwPluginInputs(config,{},[&] {if(++visits==3)throw PluginImportCancelled();});}

@@ -9,6 +9,11 @@ struct OpenMwConfig {
     std::vector<std::string> content;
     std::vector<std::string> groundCover;
     std::vector<std::filesystem::path> data;
+    // The legacy flat reader cannot establish exclusive groundcover roles
+    // when configuration composition, provider precedence or syntax is unknown.
+    // Retain selected world inputs in that case; exact output/target identity
+    // exclusion is independent of this flag.
+    bool pluginRolesComplete = true;
 };
 
 std::filesystem::path getOpenMwCfgPath();

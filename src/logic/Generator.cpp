@@ -819,6 +819,8 @@ void Generator::doGenerate(MutableEsp& esp, const std::function<bool(const Confi
     }
     std::vector<fs::path> excludedTargets{mOut};
     if (!separatelyLoadedTarget.empty()) excludedTargets.push_back(separatelyLoadedTarget);
+    if (selectedConfig && !selectedConfig->pluginRolesComplete)
+        logger->warn("Groundcover input filtering disabled: selected OpenMW configuration uses role or provider syntax that this importer cannot fully resolve; retaining uncertain plugins as world inputs.");
     const auto selectedInputs = selectWorldInputFiles(mFiles, selectedConfig ? &*selectedConfig : nullptr, excludedTargets);
     if (selectedInputs.worldFiles.empty())
         throw std::runtime_error("No world plugins remain after excluding groundcover and the output/target plugin. Select the game's content plugins.");

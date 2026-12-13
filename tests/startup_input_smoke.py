@@ -184,6 +184,7 @@ class Runs:
             'world_selection': None if not selection else dict(zip(('world_plugins', 'excluded_groundcover',
                 'excluded_output_or_target'), map(int, selection.groups()))),
             'placement_only_files': len(re.findall(r'Reading placement definitions only:', text)),
+            'input_role_fallback': 'Groundcover input filtering disabled:' in text,
             'log_sha256': sha(log)}
         self.runs.append(info)
         return data, references, info
@@ -320,11 +321,47 @@ def regression(runs, case):
     runs.check(new == old, 'manual mesh-clearance off: stale optional INI config is ignored with exact prior output')
     runs.selection(info, 2, entries=5)
 
+    # The legacy flat importer cannot prove exclusive roles across config
+    # chains, alternate valid key syntax or unhandled provider precedence.
+    # All four formerly removed real world data from an explicit input list.
+    child = case.root / 'role-child'
+    child.mkdir()
+    (child / 'openmw.cfg').write_text('content=previous.esp\n', encoding='utf-8')
+    local = case.root / 'role-local'
+    local.mkdir()
+    shutil.copyfile(case.ground, local / case.ground.name)
+    base_config = case.cfg.read_text(encoding='utf-8')
+    role_cases = {
+        'chain-content': base_config + 'config="' + str(child) + '"\n',
+        'spaced-content': base_config + '  content = previous.esp  \n',
+        'local-provider': base_config + 'data-local="' + str(local) + '"\n',
+        'relative-provider': base_config + 'data=role-local\n'}
+    for name, text in role_cases.items():
+        cfg = case.root / ('role-' + name + '.cfg')
+        cfg.write_text(text, encoding='utf-8')
+        inputs = [case.world, case.ground]
+        old, _, _ = runs.run('old-role-' + name, runs.baseline, case, inputs, cfg=cfg)
+        target_count = 0
+        output = None
+        if name == 'chain-content':
+            # Uncertain membership must not undo exact output-file protection.
+            output = case.root / 'role-own-output.esp'
+            shutil.copyfile(case.ground, output)
+            inputs = [*inputs, output]
+            target_count = 1
+        new, _, info = runs.run('new-role-' + name, runs.optimized, case, inputs, cfg=cfg, output=output)
+        runs.check(new == old and new != old_world,
+            'uncertain roles ' + name + ': complete ESP retains prior explicit world inputs')
+        runs.selection(info, 2, target=target_count, entries=5)
+        runs.check(info['input_role_fallback'], 'uncertain roles ' + name + ': conservative fallback is logged')
+
 
 def benchmark(runs, case, count):
     # Stream small batches instead of creating a million-element Python list.
     # Benign previous grass contributes neither cutting IDs nor LAND overrides,
-    # so old-all, old-world-only and new-all must produce the same whole ESP.
+    # so every variant must produce the same whole ESP. Content overlap keeps
+    # all references in one new-generator run, isolating indexing improvements
+    # from the separate exclusive-groundcover input correction.
     name = 'previous_grs_tuft'
     prefix = f.header('world.esm') + f.static['obj'](name, 'x/short.nif')
     cell_prefix = f.sub('NAME', f.st('World Cell')) + f.sub('DATA', f.pack('iii', 0, 0, 0))
@@ -335,18 +372,23 @@ def benchmark(runs, case, count):
             out.write(b''.join(f.ref(i + 1, name, float((i % 64) * 128), float(((i // 64) % 64) * 128))
                 for i in range(start, min(start + 4096, count))))
     results = []
+    world_cfg = case.configuration('benchmark-world-all', overlap=True)
     for variant, exe, inputs in [('old-all', runs.baseline, [case.world, case.ground]),
-        ('new-all', runs.optimized, [case.world, case.ground]), ('old-world-only', runs.baseline, [case.world])]:
-        data, refs, info = runs.run('benchmark-' + variant, exe, case, inputs)
+        ('new-all', runs.optimized, [case.world, case.ground]),
+        ('new-world-all', runs.optimized, [case.world, case.ground]),
+        ('old-world-only', runs.baseline, [case.world])]:
+        data, refs, info = runs.run('benchmark-' + variant, exe, case, inputs,
+            cfg=world_cfg if variant == 'new-world-all' else None)
         results.append((data, info))
         runs.safe_rock(refs, 'benchmark ' + variant)
         print('MEASURE', variant, format(info['seconds'], '.3f'), 'seconds,',
             info['reference_resolution']['entries'], 'loaded references', flush=True)
-    runs.check(results[0][0] == results[1][0] == results[2][0],
-        'benign large-grass benchmark: complete ESP bytes equal across all three controls')
+    runs.check(all(row[0] == results[0][0] for row in results),
+        'benign large-grass benchmark: complete ESP bytes equal across all four controls')
     runs.check(results[0][1]['reference_resolution']['entries'] == count + 2,
         'large-grass baseline actually loads every synthetic reference')
     runs.selection(results[1][1], 1, ground=1, entries=2)
+    runs.selection(results[2][1], 2, entries=count + 2)
     return {'synthetic_grass_references': count, 'input_bytes': case.ground.stat().st_size,
         'input_sha256': sha(case.ground), 'complete_esp_equality': True,
         'runs': [info for _, info in results],

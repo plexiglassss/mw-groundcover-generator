@@ -75,6 +75,7 @@ OpenMwPluginInputs resolveOpenMwPluginInputs(const OpenMwConfig& config,
     };
     for(const auto& name:config.content)add(name,false);
     for(const auto& name:config.groundCover)add(name,true);
+    if(!config.pluginRolesComplete)return result;
     std::unordered_set<std::string> added;
     for(const auto& [name,path]:groundcover) {
         check();const auto& identity=identities.get(path);
