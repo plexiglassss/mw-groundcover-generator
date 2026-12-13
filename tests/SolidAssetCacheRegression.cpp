@@ -117,7 +117,13 @@ int main() {
             SolidAssets assets(cfg,nullptr);const auto model=assets.get("rock.nif",true,true);
             require(model&&model->collisionBounds.max.x==300,"later loose root wins before cache");
             require(assets.cacheStatistics().persistentHits==1,"same exact bytes reusable across providers");
-            require(assets.providerFor("rock.nif")==utf8(overrideRoot/"meshes/rock.nif"),"provider remains actual winner");
+            // Directory enumeration returns native separators on Windows;
+            // a literal "meshes/rock.nif" suffix can retain forward slashes.
+            // Check file identity, including rejecting the lower-priority file.
+            const auto providerText=assets.providerFor("rock.nif");
+            const auto provider=fs::path(std::u8string(providerText.begin(),providerText.end()));
+            require(fs::equivalent(provider,overrideRoot/"meshes"/"rock.nif"),"provider remains actual winner");
+            require(!fs::equivalent(provider,data/"meshes"/"rock.nif"),"provider is not the lower-priority loose file");
         }
         config(cfg,{data});writeBytes(data/"meshes/rock.nif",source);
         const auto good=readBytes(path);

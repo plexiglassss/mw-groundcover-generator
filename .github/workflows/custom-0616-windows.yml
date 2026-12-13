@@ -128,4 +128,8 @@ jobs:
           path: |
             test-results
             build/vcpkg-manifest-install.log
+            build/Release/*.exe
+            baseline-build/Release/*.exe
+            build/GenerationCacheVersion.h
+            build/CMakeCache.txt
           if-no-files-found: ignore
