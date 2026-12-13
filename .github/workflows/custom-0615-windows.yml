@@ -1,0 +1,129 @@
+name: Custom 0.6.15 Windows memory-safe build
+
+on:
+  push:
+    branches:
+      - build-0.6.15-memory-safe
+    paths:
+      - ".github/workflows/custom-0615-windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download exact 0.6.14 build source
+        uses: actions/download-artifact@v4
+        with:
+          name: MWGroundcoverGenerator-0.6.14-Windows-x64
+          run-id: 49087353308
+          github-token: ${{ github.token }}
+          path: baseline
+
+      - name: Reconstruct and verify exact 0.6.15 source
+        shell: pwsh
+        run: |
+          $base = "baseline/MWGroundcoverGenerator-0.6.14-Source.tar.xz"
+          New-Item -ItemType Directory -Force mwgc-src | Out-Null
+          tar -xJf $base -C mwgc-src
+          if ($LASTEXITCODE -ne 0) { throw "Source extraction failed" }
+          python .mwgc-ci/0615/apply_delta.py mwgc-src
+          if ($LASTEXITCODE -ne 0) { throw "0.6.15 source validation failed" }
+
+      - uses: lukka/get-cmake@latest
+
+      - name: Install pinned current vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgCommit = "5cad485d1ddb649c8fa1022bf0b3908555e6e6ba"
+          git init vcpkg-current
+          git -C vcpkg-current remote add origin https://github.com/microsoft/vcpkg.git
+          git -C vcpkg-current fetch --depth=1 origin $vcpkgCommit
+          if ($LASTEXITCODE -ne 0) { throw "Unable to fetch pinned vcpkg revision" }
+          git -C vcpkg-current checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "Unable to check out pinned vcpkg revision" }
+          $actual = (git -C vcpkg-current rev-parse HEAD).Trim()
+          if ($actual -ne $vcpkgCommit) { throw "Unexpected vcpkg revision: $actual" }
+          & .\vcpkg-current\bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg bootstrap failed" }
+          $root = (Resolve-Path vcpkg-current).Path
+          "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Restore 0.6.10-compatible dependency cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            vcpkg-current/downloads
+            vcpkg-current/packages
+            build/vcpkg_installed
+          key: mwgc-0610-${{ runner.os }}-vcpkg-5cad485d-${{ hashFiles('mwgc-src/vcpkg.json') }}
+
+      - name: Configure
+        shell: pwsh
+        env:
+          VCPKG_BINARY_SOURCES: clear
+        run: |
+          $toolchain = Join-Path $env:VCPKG_ROOT "scripts/buildsystems/vcpkg.cmake"
+          cmake -S mwgc-src -B build -A x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$toolchain" -DVCPKG_TARGET_TRIPLET=x64-windows-static
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+
+      - name: Build Windows GUI, CLI and all regression targets
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target MWGroundcoverGenerator MWGroundcoverGeneratorCLI MWGroundcoverUnicodePathTest MWGroundcoverArchitectureTest MWGroundcoverCoverageTest MWGroundcoverArchitectureSmoke MWGroundcoverWriteControlTest MWGroundcoverMemoryTest --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
+
+      - name: Run Unicode path regression
+        shell: pwsh
+        run: |
+          $test = "build/Release/MWGroundcoverUnicodePathTest.exe"
+          if (!(Test-Path $test)) { throw "Unicode regression executable missing" }
+          & $test
+          if ($LASTEXITCODE -ne 0) { throw "Unicode OpenMW path regression failed" }
+
+      - name: Run architecture and synthetic generator regressions
+        shell: pwsh
+        run: |
+          & build/Release/MWGroundcoverArchitectureTest.exe
+          if ($LASTEXITCODE -ne 0) { throw "Architecture regression failed" }
+          python mwgc-src/tests/architecture_generator_smoke.py build/Release/MWGroundcoverArchitectureSmoke.exe
+          if ($LASTEXITCODE -ne 0) { throw "Synthetic generation regression failed" }
+          & build/Release/MWGroundcoverCoverageTest.exe
+          if ($LASTEXITCODE -ne 0) { throw "Coverage config/classifier regression failed" }
+          python mwgc-src/tests/coverage_generator_smoke.py build/Release/MWGroundcoverArchitectureSmoke.exe
+          if ($LASTEXITCODE -ne 0) { throw "Reference resolution or sparse placement regression failed" }
+          & build/Release/MWGroundcoverWriteControlTest.exe
+          if ($LASTEXITCODE -ne 0) { throw "Write control and transactional output regression failed" }
+          & build/Release/MWGroundcoverMemoryTest.exe
+          if ($LASTEXITCODE -ne 0) { throw "Memory guard and streaming spool regression failed" }
+          & build/Release/MWGroundcoverGeneratorCLI.exe --help
+          if ($LASTEXITCODE -ne 1) { throw "CLI help did not return its expected status 1" }
+          $global:LASTEXITCODE = 0
+
+      - name: Verify and stage artifacts
+        shell: pwsh
+        run: |
+          $gui = "build/Release/MWGroundcoverGenerator.exe"
+          $cli = "build/Release/MWGroundcoverGeneratorCLI.exe"
+          if (!(Test-Path $gui)) { throw "GUI executable missing" }
+          if (!(Test-Path $cli)) { throw "CLI executable missing" }
+          New-Item -ItemType Directory -Force artifact | Out-Null
+          Copy-Item $gui artifact/
+          Copy-Item $cli artifact/
+          tar -cJf artifact/MWGroundcoverGenerator-0.6.15-Source.tar.xz -C mwgc-src .
+          if ($LASTEXITCODE -ne 0) { throw "Unable to package matching source" }
+          Get-FileHash artifact/MWGroundcoverGenerator.exe -Algorithm SHA256 | Out-File artifact/SHA256SUMS.txt -Encoding utf8
+          Get-FileHash artifact/MWGroundcoverGeneratorCLI.exe -Algorithm SHA256 | Out-File artifact/SHA256SUMS.txt -Encoding utf8 -Append
+          Get-FileHash artifact/MWGroundcoverGenerator-0.6.15-Source.tar.xz -Algorithm SHA256 | Out-File artifact/SHA256SUMS.txt -Encoding utf8 -Append
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MWGroundcoverGenerator-0.6.15-Windows-x64
+          path: artifact
+          if-no-files-found: error
