@@ -80,7 +80,7 @@ jobs:
           tar -xJf $archive -C baseline-src
           if ($LASTEXITCODE -ne 0) { throw 'Baseline extraction failed' }
           $installed = (Resolve-Path build/vcpkg_installed).Path
-          cmake -S baseline-src -B baseline-build -A x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_INSTALLED_DIR="$installed"
+          cmake -S baseline-src -B baseline-build -A x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_INSTALLED_DIR="$installed"
           if ($LASTEXITCODE -ne 0) { throw 'Baseline configure failed' }
           cmake --build baseline-build --config Release --target MWGroundcoverArchitectureSmoke --parallel 3
           if ($LASTEXITCODE -ne 0) { throw 'Baseline build failed' }
