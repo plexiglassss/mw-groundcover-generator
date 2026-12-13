@@ -62,7 +62,7 @@ jobs:
       - name: Build GUI, CLI and regression executables
         shell: pwsh
         run: |
-          cmake --build build --config Release --target MWGroundcoverGenerator MWGroundcoverGeneratorCLI MWGroundcoverUnicodePathTest MWGroundcoverArchitectureTest MWGroundcoverCoverageTest MWGroundcoverArchitectureSmoke MWGroundcoverWriteControlTest MWGroundcoverGeometryAccelerationTest MWGroundcoverTerrainLookupTest MWGroundcoverSolidAssetCacheTest MWGroundcoverGenerationCacheTest MWGroundcoverGenerationSnapshotTest MWGroundcoverParallelWorkTest --parallel 3
+          cmake --build build --config Release --target MWGroundcoverGenerator MWGroundcoverGeneratorCLI MWGroundcoverUnicodePathTest MWGroundcoverArchitectureTest MWGroundcoverCoverageTest MWGroundcoverArchitectureSmoke MWGroundcoverWriteControlTest MWGroundcoverLayoutSeedTest MWGroundcoverGeometryAccelerationTest MWGroundcoverTerrainLookupTest MWGroundcoverSolidAssetCacheTest MWGroundcoverGenerationCacheTest MWGroundcoverGenerationSnapshotTest MWGroundcoverParallelWorkTest --parallel 3
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
       - name: Download the exact 0.6.15 comparison source
         uses: actions/download-artifact@v4

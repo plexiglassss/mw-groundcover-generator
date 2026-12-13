@@ -105,6 +105,11 @@ target_compile_features(MWGroundcoverWriteControlTest PRIVATE cxx_std_20)
 target_link_libraries(MWGroundcoverWriteControlTest PRIVATE Threads::Threads)
 add_test(NAME WriteControlRegression COMMAND MWGroundcoverWriteControlTest)
 
+add_executable(MWGroundcoverLayoutSeedTest tests/LayoutSeedRegression.cpp)
+target_compile_features(MWGroundcoverLayoutSeedTest PRIVATE cxx_std_20)
+target_link_libraries(MWGroundcoverLayoutSeedTest PRIVATE Threads::Threads)
+add_test(NAME LayoutSeedRegression COMMAND MWGroundcoverLayoutSeedTest)
+
 # Exact-output performance regressions (no game assets required).
 target_link_libraries(MWGroundcoverGenerator Threads::Threads)
 target_link_libraries(MWGroundcoverGeneratorCLI Threads::Threads)

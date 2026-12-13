@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <algorithm>
+#include <ctime>
 
 #if defined(WIN32) || defined(_WIN32) || defined(__WIN32) && !defined(__CYGWIN__)
 #include <windows.h>
@@ -43,6 +44,10 @@ GUI::GUI(wxWindow *parent, std::shared_ptr<spdlog::logger> logger) : GrassGen(pa
     auto* outer = new wxBoxSizer(wxVERTICAL);
     outer->Add(original, 1, wxEXPAND);
     auto* row = new wxBoxSizer(wxHORIZONTAL);
+    keepLayoutForRepeats = new wxCheckBox(this, wxID_ANY, "Keep layout for faster repeats");
+    keepLayoutForRepeats->SetValue(true);
+    keepLayoutForRepeats->SetToolTip("Keep the same grass layout for Generate and Regenerate, including after restarting, so unchanged areas can be reused. Uncheck for a new layout on each run.");
+    row->Add(keepLayoutForRepeats, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
     row->AddStretchSpacer();
     pauseWrite = new wxButton(this, wxID_ANY, "Pause");
     stopWrite = new wxButton(this, wxID_ANY, "Stop");
@@ -60,17 +65,22 @@ GUI::GUI(wxWindow *parent, std::shared_ptr<spdlog::logger> logger) : GrassGen(pa
         if (writeControl) writeControl->stop();
         refreshWriteControls();
     });
+    keepLayoutForRepeats->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
+        if (!hasBackgroundWork()) saveSettings();
+    });
     Bind(wxEVT_TIMER, [this](wxTimerEvent&) { pollWriteProgress(); }, writeTimer.GetId());
     refreshWriteControls();
     Layout();
     Bind(wxEVT_TIMER, &GUI::OnImportTimer, this, importTimer.GetId());
-    boost::property_tree::ptree settings;
     try {
-        boost::property_tree::ini_parser::read_ini(SETTINGS_FILE, settings);
+        boost::property_tree::ini_parser::read_ini(SETTINGS_FILE, settingsSnapshot);
     } catch (boost::property_tree::ini_parser_error& e) {
         logger->error("Failed to read ini, got error: {}", e.what());
     }
 
+    layoutSeed = LayoutSeedState::fromSettings(settingsSnapshot);
+    keepLayoutForRepeats->SetValue(layoutSeed.keepLayout);
+    const auto& settings = settingsSnapshot;
     auto morrowindDirFromSettings = settings.get_optional<std::string>("General.MorrowindDirectory");
     if (morrowindDirFromSettings.has_value() && !morrowindDirFromSettings.get().empty() && fs::exists(fs::path(morrowindDirFromSettings.value()))) {
         morrowindDirectory = fs::path(morrowindDirFromSettings.value());
@@ -112,6 +122,31 @@ GUI::GUI(wxWindow *parent, std::shared_ptr<spdlog::logger> logger) : GrassGen(pa
         regenerateConfigurationPicker->SetPath(regenConfig.value());
     }
 
+}
+
+void GUI::saveSettings() {
+    try {
+        // Update known fields in the loaded tree so additional settings survive.
+        settingsSnapshot.put("Generate.Configuration", mIniLoc->GetPath().utf8_string());
+        settingsSnapshot.put("Generate.Output", mOutputFile->GetPath().utf8_string());
+        settingsSnapshot.put("Regenerate.Configuration", regenerateConfigurationPicker->GetPath().utf8_string());
+        if (!morrowindDirectory.empty())
+            settingsSnapshot.put("General.MorrowindDirectory", morrowindDirectory.string());
+        layoutSeed.keepLayout = keepLayoutForRepeats->GetValue();
+        layoutSeed.updateSettings(settingsSnapshot);
+        saveGuiSettings(SETTINGS_FILE, settingsSnapshot);
+    } catch (const std::exception& error) {
+        logger->error("Could not save generator settings; this session can continue: {}", error.what());
+    }
+}
+
+unsigned GUI::prepareLayoutSeed() {
+    layoutSeed.keepLayout = keepLayoutForRepeats->GetValue();
+    const auto seed = layoutSeed.chooseSeed(static_cast<unsigned>(std::time(nullptr)));
+    // Save before starting the worker, including runs later stopped by the user.
+    // A write failure still leaves this session's in-memory seed available.
+    saveSettings();
+    return seed;
 }
 
 void GUI::pollWriteProgress() {
@@ -232,7 +267,7 @@ void GUI::setControlsBusy(bool busy) {
             regenerateTargetPicker, regenerateOutputPicker, regenerateAddBasePluginButton,
             regenerateRemoveBaseButton, regenerateBasePlugins, regenerateIfEmpty,
             regenerateIfFloatingCheckbox, regenerateButton, fixSetTargetButton, fixTargetPicker,
-            fixOutputPicker, fixOptions, fixButton
+            fixOutputPicker, fixOptions, fixButton, keepLayoutForRepeats
         };
         for (auto* control : controls) {
             busyControlStates.emplace_back(control, control->IsEnabled());
@@ -411,19 +446,7 @@ void GUI::OnClose(wxCloseEvent& event) {
         event.Veto();
         return;
     }
-    boost::property_tree::ptree settings;
-    settings.add("Generate.Configuration", mIniLoc->GetPath().utf8_string());
-    settings.add("Generate.Output", mOutputFile->GetPath().utf8_string());
-    settings.add("Regenerate.Configuration", regenerateConfigurationPicker->GetPath().utf8_string());
-    if (!morrowindDirectory.string().empty()) {
-        settings.add("General.MorrowindDirectory", morrowindDirectory.string());
-    }
-
-    try {
-        boost::property_tree::ini_parser::write_ini(SETTINGS_FILE, settings);
-    } catch (boost::property_tree::ini_parser_error& e) {
-        logger->error("Failed to write ini, got error: {}", e.what());
-    }
+    saveSettings();
 
     try {
         logger->flush();
@@ -545,6 +568,7 @@ void GUI::OnGenPress(wxCommandEvent &event) {
     }
 
     const auto openMwConfig = loadOrder->getSourceConfig();
+    const auto randomSeed = prepareLayoutSeed();
     launchWrite(GEN_WORKER_BASE_EVT_ID, [=, this] {
             Generator generator(
                     logger,
@@ -554,7 +578,7 @@ void GUI::OnGenPress(wxCommandEvent &event) {
                     iniPath,
                     files,
                     outPath,
-                    time(nullptr), openMwConfig);
+                    randomSeed, openMwConfig);
             generator.generate();
     });
 }
@@ -611,6 +635,7 @@ void GUI::OnRegenerateStart(wxCommandEvent &event) {
     regenerateOptions.regenerateWhenEmpty = regenerateIfEmpty->GetValue();
 
     const auto openMwConfig = loadOrder->getSourceConfig();
+    const auto randomSeed = prepareLayoutSeed();
     launchWrite(REGEN_WORKER_BASE_EVT_ID, [=, this] {
             Generator generator(
                     logger,
@@ -620,7 +645,7 @@ void GUI::OnRegenerateStart(wxCommandEvent &event) {
                     iniPath,
                     files,
                     output,
-                    time(nullptr), openMwConfig);
+                    randomSeed, openMwConfig);
             generator.generateFromExisting(plugin, regenerateOptions);
     });
 }

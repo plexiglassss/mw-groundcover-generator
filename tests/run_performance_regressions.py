@@ -7,7 +7,7 @@ a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
 suffix='.exe' if os.name=='nt' else ''
 def exe(name):return str((a.bin/(name+suffix)).resolve())
 commands=[]
-for name in ['UnicodePath','Architecture','Coverage','WriteControl','GeometryAcceleration','TerrainLookup','SolidAssetCache','GenerationCache','GenerationSnapshot','ParallelWork']:
+for name in ['UnicodePath','Architecture','Coverage','WriteControl','LayoutSeed','GeometryAcceleration','TerrainLookup','SolidAssetCache','GenerationCache','GenerationSnapshot','ParallelWork']:
  commands.append((name,[exe('MWGroundcover'+name+'Test')]))
 script=Path(__file__).resolve().parent;smoke=exe('MWGroundcoverArchitectureSmoke')
 for name in ['architecture_generator_smoke','coverage_generator_smoke','static_footprint_smoke']:

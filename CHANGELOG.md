@@ -7,6 +7,7 @@
 - Reuse completed source-cell chunks only with matching configuration, relevant terrain/palettes/blockers/models, source metadata and incoming RNG state. Regenerate affected chunks conservatively, retain cross-cell jittered output, and rebuild final plugin metadata freshly. Validate corrupt/truncated checkpoints before mutation and use bounded atomic cache writes.
 - Resolve fixed nonzero position jitter directly, avoiding the old equal-range random-distribution hang. The supplied INI has no explicit equal nonzero position ranges; this is not an established cause of the reported runtime.
 - Record stage timings and cache/worker counters. Keep Pause/Resume/Stop active through parallel and cache paths, with transactional output replacement.
+- Add a saved GUI "Keep layout for faster repeats" option, enabled by default. Keep the selected seed across repeated Generate/Regenerate runs and normal restarts so validated cell checkpoints can be reused; clear it to choose a new layout. Select and save the seed before launching work; preserve the existing generator RNG algorithm and CLI seed control.
 - Add full-output baseline equivalence, selective invalidation, model-cache, terrain, BVH, configuration/RNG and concurrency regressions. Keep the paired 0.6.15 INI byte-for-byte unchanged. Full user-modlist runtime and visual results are not established by synthetic tests.
 
 ## 0.6.15 - Static footprint clearance

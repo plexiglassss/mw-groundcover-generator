@@ -29,6 +29,7 @@
 
 #include "logic/LoadOrder.h"
 #include "logic/PluginImport.h"
+#include "LayoutSeed.h"
 
 #include "GrassGen.h"
 
@@ -52,6 +53,9 @@ private:
     wxTimer writeTimer;
     wxButton* pauseWrite = nullptr;
     wxButton* stopWrite = nullptr;
+    wxCheckBox* keepLayoutForRepeats = nullptr;
+    LayoutSeedState layoutSeed;
+    boost::property_tree::ptree settingsSnapshot;
     bool closeAfterWrite = false;
     wxString lastWriteStatus;
     std::mutex progressMutex;
@@ -64,6 +68,8 @@ private:
     void launchWrite(int baseId, std::function<void()> work);
     void finishWrite();
     void OnThreadCancelled(wxCommandEvent& event);
+    void saveSettings();
+    unsigned prepareLayoutSeed();
     std::vector<std::pair<wxWindow*, bool>> busyControlStates;
     std::vector<std::string> selectionsBeforeImport;
 

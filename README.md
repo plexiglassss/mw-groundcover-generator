@@ -30,6 +30,15 @@ inputs invalidate matching work. When an earlier change alters the random
 sequence, later cells are recomputed until a valid matching checkpoint exists.
 Reused chunks include placements jittered into neighboring destination cells.
 
+The GUI's **Keep layout for faster repeats** option is on by default. The first
+run chooses a random seed; later Generate and Regenerate runs reuse that seed,
+including after a normal restart. The seed and preference are saved in the
+tool's existing settings file before starting work. This makes checkpoint reuse
+available during ordinary GUI use while retaining the chosen grass layout.
+Clear the option when you want a new random layout. A new seed also means fresh
+cell calculations; parsed model caches can still be reused. Command-line users
+can retain the same layout with the existing `--seed` argument.
+
 Caches are automatic. On Windows they live in
 `%LOCALAPPDATA%\MWGroundcoverGenerator\Cache`, with a 2 GiB budget for cell
 checkpoints. Missing, corrupt, unwritable or full caches cause normal fresh
@@ -44,7 +53,8 @@ For diagnosis, `MWGC_WORKERS=1` forces serial clearance;
 These environment variables are optional developer controls. No command-line
 configuration is required for normal GUI use.
 
-The optimization is checked with complete ESP byte comparisons against the
+The optimization is checked with complete ESP byte comparisons for the same
+seed and input against the
 exact 0.6.15 source, dedicated geometry/terrain/caching/concurrency tests, and
 cache-invalidating input mutations. Synthetic timings do not predict the
 runtime of a specific full modlist. No reduction of density, view distance,
