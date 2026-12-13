@@ -6,7 +6,7 @@
 #include <vector>
 #include <iostream>
 
-#include <fmt/core.h>
+#include <fmt/format.h>
 
 #include "ESFile.h"
 #include "EspWriter.h"
@@ -60,12 +60,16 @@ public:
     inline bool isInterior() const { return ((data.flags & 0x01) != 0); }
 
     inline GridId getGridPosition() const {
-        assert(!isInterior());
+        if (isInterior()) {
+            throw std::runtime_error("Internal error: tried to get grid position for an interior cell");
+        }
         return GridId(data.gridX, data.gridY);
     }
 
     inline void setName(const std::string& name) {
-        assert(!isInterior());
+        if (isInterior()) {
+            throw std::runtime_error("Internal error: tried to set an exterior cell name on an interior cell");
+        }
         cellName = name;
     }
 

@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <optional>
 #include <vector>
+#include <stdexcept>
 
 class RecordType {
     uint32_t type;
@@ -123,7 +124,9 @@ inline size_t SubRecordWriter::getLength<std::string>(const std::string& data) {
 template<>
 inline void SubRecordWriter::write<std::string>(const std::string& data) {
     auto strLen  = SubRecordWriter::getLength(data);
-    assert(strLen == data.length() + 1);
+    if (strLen != data.length() + 1) {
+        throw std::runtime_error("Internal error while writing plugin: string length mismatch");
+    }
     writtenLength += strLen;
     ofStream->write(data.c_str(), strLen);
     char null = '\0';

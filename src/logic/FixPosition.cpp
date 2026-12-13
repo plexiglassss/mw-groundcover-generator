@@ -1,3 +1,4 @@
+#include "logic/WriteControl.h"
 #include "FixPosition.h"
 
 PositionUpdater::PositionUpdater(std::shared_ptr<spdlog::logger> logger,
@@ -15,7 +16,12 @@ PositionUpdater::PositionUpdater(std::shared_ptr<spdlog::logger> logger,
 void PositionUpdater::fix(bool operationIsDelete) {
     try {
         doFix(operationIsDelete);
+    } catch (const WriteCancelled&) {
+        throw;
     } catch (std::exception& e) {
+        sendFailure(e);
+    } catch (...) {
+        std::runtime_error e("Unknown non-standard exception while fixing positions");
         sendFailure(e);
     }
 }
@@ -25,6 +31,7 @@ void PositionUpdater::doFix(bool operationIsDelete) {
 
     int fileProgress = 0;
     for (const auto& filePath: inputFiles) {
+        writeCheckpoint();
         std::string fileName = filePath.filename().string();
 
         logger->info("Loading plugin: {}", filePath.string());
@@ -51,11 +58,13 @@ void PositionUpdater::doFix(bool operationIsDelete) {
     int offsetProcess = 0;
     std::map<std::string, std::map<int, int>> offsetCountsByObjId;
     for (const auto& cellPair: esp.exteriorCells) {
+        writeCheckpoint();
         auto& cell = cellPair.second;
         logger->info("Getting offsets from cell: {}, {}", cell->getGridPosition().x, cell->getGridPosition().y);
         sendStatusUpdate(static_cast<int>(offsetProcess++ / float(esp.exteriorCells.size()) * 100), "Getting offsets from cell: " + std::to_string(cell->getGridPosition().x) + ", " + std::to_string(cell->getGridPosition().y));
 
         for (auto& reference: cell->references) {
+            writeCheckpoint();
             auto landHeight = fc.getHeightAt(reference.position.x, reference.position.y);
             auto offset = static_cast<int>(round(reference.position.z - landHeight));
             offsetCountsByObjId[reference.name][offset]++;
@@ -66,6 +75,7 @@ void PositionUpdater::doFix(bool operationIsDelete) {
     sendStatusUpdate(0, "Calculating per object offsets");
     std::map<std::string, int> offsetsByObjId;
     for (const auto& offsetCountsForObj: offsetCountsByObjId) {
+        writeCheckpoint();
         auto maxCount = std::max_element(
                 offsetCountsForObj.second.begin(), offsetCountsForObj.second.end(),
                 [](const auto& p1, const auto& p2) {
@@ -78,6 +88,7 @@ void PositionUpdater::doFix(bool operationIsDelete) {
 
     int cellUpdateProgress = 0;
     for (const auto& cellPair: esp.exteriorCells) {
+        writeCheckpoint();
         auto& cell = cellPair.second;
         logger->info("Processing cell: {}, {}", cell->getGridPosition().x, cell->getGridPosition().y);
 
@@ -88,6 +99,7 @@ void PositionUpdater::doFix(bool operationIsDelete) {
 
         if (operationIsDelete) {
             auto shouldDelete = [&](const CellReference& reference) {
+                writeCheckpoint();
                 auto expectedZ = fc.getHeightAt(reference.position.x, reference.position.y) + offsetsByObjId.at(reference.name);
                 return fabs(expectedZ - reference.position.z) > MAX_ALLOWED_Z_ERROR;
             };
@@ -99,6 +111,7 @@ void PositionUpdater::doFix(bool operationIsDelete) {
             );
         } else {
             for (auto& reference : cell->references) {
+                writeCheckpoint();
                 auto expectedZ = fc.getHeightAt(reference.position.x, reference.position.y) + offsetsByObjId.at(reference.name);
                 if (fabs(expectedZ - reference.position.z) > MAX_ALLOWED_Z_ERROR) {
                     auto angle = fc.getAngleAt(reference.position.x, reference.position.y);
@@ -120,7 +133,7 @@ void PositionUpdater::doFix(bool operationIsDelete) {
     sendStatusUpdate(0, fmt::format("Saving file to: {}", outputPath.filename().string()));
 
     try {
-        esp.save(outputPath);
+        saveTransactionally(outputPath, [&](const std::filesystem::path& temp) { esp.save(temp); });
     } catch (std::exception& e) {
         std::throw_with_nested(std::runtime_error("Failed to save plugin " + exitingPlugin.string()));
     }

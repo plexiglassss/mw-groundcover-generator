@@ -1,4 +1,114 @@
+## 0.6.16 - Exact-output performance update
+
+- Cache weighted mesh distributions, patch shapes and zero-distance texture bans; avoid copying full INI rules and property trees in hot paths; retain mesh ID lookup results.
+- Index winning LAND providers and independent CELL metadata fallbacks; reuse terrain-square slope calculations with snapshot-safe thread-local caches.
+- Add conservative 512-unit blocker shortlists, prepared reference transforms, triangle BVHs and bounded parallel final collision batches. Preserve the original RNG and source/output order; run small batches serially.
+- Cache supported parsed model geometry after exact current source-byte and mode validation. Rebuild derived acceleration from validated triangles; preserve fallback behavior.
+- Reuse completed source-cell chunks only with matching configuration, relevant terrain/palettes/blockers/models, source metadata and incoming RNG state. Regenerate affected chunks conservatively, retain cross-cell jittered output, and rebuild final plugin metadata freshly. Validate corrupt/truncated checkpoints before mutation and use bounded atomic cache writes.
+- Resolve fixed nonzero position jitter directly, avoiding the old equal-range random-distribution hang. The supplied INI has no explicit equal nonzero position ranges; this is not an established cause of the reported runtime.
+- Record stage timings and cache/worker counters. Keep Pause/Resume/Stop active through parallel and cache paths, with transactional output replacement.
+- Add full-output baseline equivalence, selective invalidation, model-cache, terrain, BVH, configuration/RNG and concurrency regressions. Keep the paired 0.6.15 INI byte-for-byte unchanged. Full user-modlist runtime and visual results are not established by synthetic tests.
+
+## 0.6.15 - Static footprint clearance
+
+- Opt-in `bLawnmowerStaticFootprint` and `fLawnmowerStaticFootprintPadding` (12 units). Use positively classified rock and compact solid STAT references, including names inferred from the resolved NIF basename. Preserve explicit skip and no-grass marker policy.
+- Use reliable visible surfaces together with available explicit collision. Test the compact root envelope from terrain to the top of the transformed static; suppress roots beneath overhangs and restore uncovered ground. Entirely buried geometry below the ground tolerance no longer cuts the surface. Preserve the old radius for unsupported assets, or supported explicit collision when visible geometry cannot be obtained. No claim of full coverage for unsupported meshes.
+- Ensure footprint clearance crosses exterior cell borders even when legacy DeepClean is off. Apply to final jittered base and patch placement roots. Keep architecture, tree, density, sparse-tile, reference-winner and pause/stop behavior.
+- Add synthetic static footprint ESP smoke tests and focused geometry and classifier checks. User-modlist visual/performance validation remains outstanding.
+
+## 0.6.14 - Pause / Resume / Stop
+
+- Cooperative generator cancellation, pause/resume and transactional ESP output. No density changes.
+
+## 0.6.13 - World-wide groundcover coverage candidate
+
+- Resolve exterior placed reference winners in plugin order, using the original cell and master-qualified reference number; honor reference DELE and paired MVRF/CNDT/FRMR relocation records. Keep unrelated plugin-local numbers distinct and preserve repeated CELL reference blocks. Log overrides, deleted winners, moved winners, active entries and malformed MAST slots.
+- Correct inverted sparse tile acceptance for base and patch placement gaps above 512; new explicit `fSparseTileChance` and `fPatchSparseTileChanceN` probabilities allow existing tuned configurations to preserve density. Existing parent tile gating remains in effect for its patches.
+- With architecture clearance enabled, eligible generic static blockers can use supported explicit collision geometry; only positively classified architecture may use visual fallback. Expand compact decorative flora classification, preserving protected structures and explicit no-grass markers.
+- Optional `fLawnmowerLegacyObjectPatchPadding` reduces excessive non-marker legacy patch padding; unresolved core blocker radii remain unchanged.
+- Paired INI: tune 201 already-dense profiles to gap 40 and tighter position jitter, increase 65-degree base limits to 80 degrees, explicitly preserve existing patch spacing and inherited settings, retain sparse density of 99 profiles, and add five Ascadian Isles mixed-terrain overrides. No plugin-specific generator hardcoding.
+- New coverage regression and synthetic ESP tests. Full-user-modlist visual and performance validation remains outstanding.
+
+## 0.6.12 - architecture clearance (test candidate)
+
+- Opt-in geometry-based clearance for existing fence, wall, door and building blockers; explicit collision preferred, static visible geometry used if no usable collision triangles exist.
+- Compact root footprints; independent architecture-only patch padding; legacy fallback for unsupported models.
+- Preserve existing tree, rock, organic flora and explicit no-grass policies and the 0.6.11 Unicode changes.
+
 # Changelog
+
+## 0.6.10 - 2026-11-09
+
+### Fixed
+- Recheck patch padding after position jitter, including legacy radius mode.
+- Check every generated mesh choice after final rotation/scale against model-backed solid trees and rocks when the new option is enabled. Geometry-backed objects bypass origin-circle prechecks.
+- Recognize terrain rocks omitted by the legacy table, including `terrain_rock_ai_12`.
+- Index blocker influence across exterior CELL boundaries when DeepClean is enabled, including references in cells without LAND.
+
+### Added
+- Opt-in `bLawnmowerMeshClearance` (default 0, enabled in the paired INI) and optional `sLawnmowerOpenMWConfig`. GUI generation retains the exact imported configuration.
+- Bounded STAT metadata resolution, classic BSA resource lookup and sequential NetImmerse 4.0.0.2 collision/visual geometry parsing. No new third-party dependency.
+- Optional per-placement horizontal solid-clearance margins and once-per-model fallback diagnostics. Unsupported geometry uses explicitly logged legacy/point fallback; coverage is not silently claimed.
+
+### Preserved and limits
+- All 666 paired texture sections, dense grass, natural edges, flowers, saplings and organic/small-flora policy. Responsive 0.6.8 import remains in place.
+- Classic static geometry only; missing explicit collision, unreliable animated generated bounds and unsupported records retain fallbacks. Open-shell containment is approximate. The inherited effective CELL reference override/deletion/move limitation remains open.
+- This package requires fresh groundcover generation. It does not modify the installed ESP by itself or establish in-game results.
+
+## 0.6.8 - 2026-11-09
+
+### Fixed
+- Move plugin-import preparation off the wxWidgets event thread so configuration reading, path resolution and load-order preparation do not freeze the window.
+- Show import progress and stage text while work is running. Keep the displayed plugin list until a replacement is ready, and restore the controls after success or failure.
+- Keep worker-owned import state separate from widgets and handle window closure without a worker accessing a destroyed frame.
+
+### Distribution
+- Include the matching complete project source as a separate source archive alongside the ready Windows GUI/CLI package.
+- Preserve the 0.6.7 organic-plant, small-flora, tree and reference-scale behavior. This UI update does not require a new generation INI or change an existing grass ESP.
+
+## 0.6.7 - 2026-11-09
+
+### Added
+- Added independent optional `fLawnmowerSmallFloraRadius` and `fLawnmowerSmallFloraPatchPadding` settings for recognized decorative bushes, shrubs, ferns, grass, saplings and bonsai. Each omitted setting preserves the object's existing treatment, including tree-specific settings where applicable. The paired dense-grass INI selects radius `16` and extra patch padding `0`.
+- Added opt-in `bLawnmowerScaleDownVegetation` (default `0`). Vegetation clearance and its patch padding can shrink with a placed reference's `XSCL`; the effective multiplier is `min(clamp(scale, 0.5, 2), 1)`. Missing or invalid scale uses `1`. This never increases an existing circle or rescales structures, rocks or explicit no-grass blockers.
+- Added regression coverage for independently omitted settings, protected IDs, placed-reference scale, final jitter and a plant beside actual vanilla decorative grass/bush records.
+
+### Fixed
+- An unrelated unidentified placeable record no longer disables all organic-plant exemptions. Ambiguous records conservatively invalidate the recovered candidate IDs only; malformed known-ID records still mask older definitions. Cross-type collision protection remains in force.
+- Optional metadata strings use bounded record strings: a missing NUL terminator is accepted within the declared payload, and bytes after the first NUL are ignored. Required empty identities/models remain invalid for the plant exemption.
+- Log small-flora and scale settings, and distinguish unidentified/ambiguous metadata diagnostics from per-object eligibility. These diagnostics do not establish the cause of every photographed clearing.
+
+### Scope
+- All 666 texture sections in the paired complete INI are preserved byte-for-byte. This update does not regenerate or replace an installed grass ESP by itself.
+- Object cutting remains based on names and reference origins, without mesh footprints or vertical overlap. Effective CELL reference override/deletion/move resolution remains an open limitation; it is not repaired in this release.
+
+## 0.6.6 - 2026-11-09
+
+### Added
+- Added global `fLawnmowerTreeRadius` (default `120`) and `fLawnmowerTreePatchPadding` (defaults to the effective `fLawnmowerPatchPadding`). This permits closer grass and flowers around recognized tree/parasol IDs while leaving the original object-radius tables and non-tree patch padding unchanged.
+- Tree-only settings preserve skip precedence and exclude explicit rock, structural and no-grass ID collisions. Generic `ex_` and style prefixes alone do not disqualify a tree. Classification remains based on case-insensitive base-object IDs, not mesh geometry or reference scale.
+- Explicit tree settings must be finite, nonnegative numbers. Zero radius retains the exact-origin rejection; it is not a blanket disable switch. Flower padding applies before position jitter, and the final tree-radius check still applies after jitter.
+- Log the effective tree radius and tree patch padding. Added policy, configuration and synthetic generation regressions covering defaults, inherited padding, invalid values, protected objects, organic plants, and jittered placement.
+
+## 0.6.5 - 2026-11-09
+
+### Added
+- Added opt-in global `bLawnmowerIgnoreOrganicPlants` (default `0`). Eligible organic plant containers no longer create lawnmower clearance in ordinary grass or flower patches; tree, rock, structural and no-grass classifications retain their previous radius.
+- Added bounded optional CONT metadata parsing with case-insensitive load-order resolution. Deleted, nonorganic and malformed winning records remain negative evidence instead of exposing older organic definitions.
+- Log the effective setting and number of cached plant references omitted from cutting.
+- Added focused metadata/policy tests and synthetic plugin integration coverage. The policy is based on container metadata and names; it does not infer mesh dimensions, reference scale or script-only harvesting.
+
+## 0.6.4 - 2026-06-04
+
+### Fixed
+- Made Lawnmower object cutting patch-aware. Patch/cluster candidates are now pre-cut with configurable padding so dense flower patches do not creep into no-grass rings around exterior objects.
+- Added global INI switches `bLawnmowerPatches` and `fLawnmowerPatchPadding`.
+
+## 0.6.3 - 2026-05-29
+
+### Added
+- Integrated Lawnmower-style object cutting during generation. Generated groundcover can now be skipped around exterior objects such as houses, doors, shrines, rocks, tents, flora, and `nograss_*` blocker refs using the Lawnmower radius tables.
+- Added global INI switches `bLawnmower` and `bLawnmowerDeepClean`.
 
 ## 0.6.2 - 2026-04-05
 

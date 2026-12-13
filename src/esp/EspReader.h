@@ -5,12 +5,14 @@
 #include <string>
 #include <optional>
 #include <cassert>
+#include <stdexcept>
 #include <vector>
 #include <set>
 #include <filesystem>
 #include <sstream>
+#include <cstdint>
 
-#include <fmt/core.h>
+#include <fmt/format.h>
 
 #include "EspWriter.h"
 
@@ -32,6 +34,9 @@ public:
         T read() {
             T t;
             ifStream->read(reinterpret_cast<char*>(&t), sizeof(T));
+            if (ifStream->fail()) {
+                throw std::runtime_error("Unexpected end of file while reading subrecord data");
+            }
             return t;
         }
 
@@ -44,16 +49,24 @@ public:
             }
             T t;
             ifStream->read(reinterpret_cast<char*>(&t), sizeof(T));
+            if (ifStream->fail()) {
+                throw std::runtime_error("Unexpected end of file while reading entire subrecord");
+            }
             return t;
         }
 
         template<class T>
         std::vector<T> readEntireSubRecordAsArray() {
             const size_t size = length/sizeof(T);
-            assert(size > 0);
+            if (size == 0) {
+                throw std::runtime_error("Unexpected empty subrecord array");
+            }
             std::vector<T> result;
             result.resize(size);
             ifStream->read(reinterpret_cast<char*>(&result[0]), sizeof(T)*size);
+            if (ifStream->fail()) {
+                throw std::runtime_error("Unexpected end of file while reading subrecord array");
+            }
             return result;
         }
 
@@ -61,6 +74,9 @@ public:
         std::array<T, SIZE> readFixedArray() {
             std::array<T, SIZE> result;
             ifStream->read(reinterpret_cast<char*>(result.data()), sizeof(T)*SIZE);
+            if (ifStream->fail()) {
+                throw std::runtime_error("Unexpected end of file while reading fixed-size subrecord array");
+            }
             return result;
         }
     };
@@ -100,7 +116,9 @@ public:
         }
 
         SubRecordIterator& operator++() {
-            assert(ifStream->tellg() <= nextSubRecordStart);
+            if (ifStream->tellg() > nextSubRecordStart) {
+                throw std::runtime_error("ESP reader moved past the next subrecord start");
+            }
             ifStream->seekg(nextSubRecordStart);
             if (nextSubRecordStart < recordEnd) {
                 next();
@@ -135,6 +153,16 @@ public:
                uint32_t header, uint32_t flags) : ifStream(ifStream), fileSize(fileSize), nextRecordStart(nextRecordStart), type(type),
                                                   length(length), header(header), flags(flags) {}
 
+        // Optional metadata readers can parse this exact record boundary without
+        // changing the existing terrain/CELL subrecord parsing path.
+        std::vector<std::uint8_t> readPayload() const {
+            std::vector<std::uint8_t> payload(length);
+            ifStream->seekg(nextRecordStart - std::streamoff(length));
+            if (length != 0) ifStream->read(reinterpret_cast<char*>(payload.data()), length);
+            if (ifStream->fail()) throw std::runtime_error("Unexpected end of file while reading record payload");
+            return payload;
+        }
+
         SubRecordIterator begin() const {
             return SubRecordIterator{ifStream, fileSize, nextRecordStart};
         }
@@ -157,7 +185,9 @@ public:
         }
 
         RecordIterator& operator++() {
-            assert(ifStream->tellg() <= nextRecordStart);
+            if (ifStream->tellg() > nextRecordStart) {
+                throw std::runtime_error("ESP reader moved past the next record start");
+            }
             ifStream->seekg(nextRecordStart);
             next();
             return *this;
@@ -174,7 +204,9 @@ public:
     std::ifstream ifStream;
     uintmax_t fileSize;
     EspReader(const std::filesystem::path& path) {
-        assert(std::filesystem::exists(path));
+        if (!std::filesystem::exists(path)) {
+            throw std::runtime_error("File does not exist: " + path.string());
+        }
         fileSize = std::filesystem::file_size(path);
         ifStream = std::ifstream(path, std::ios::in | std::ios::binary);
         if (ifStream.fail()) {
@@ -191,7 +223,12 @@ template<>
 inline std::string EspReader::SubRecord::read<std::string>() {
     std::string result(length, '\0');
     ifStream->read(result.data(), length);
-    assert(result[result.length()-1] == '\0');
+    if (ifStream->fail()) {
+        throw std::runtime_error("Unexpected end of file while reading string subrecord");
+    }
+    if (result.empty() || result[result.length()-1] != '\0') {
+        throw std::runtime_error("Expected null-terminated string subrecord");
+    }
     return result.substr(0, length - 1);
 }
 

@@ -1,18 +1,22 @@
 #include "EspReader.h"
 
 #include <algorithm>
+#include <cctype>
 
-#include <fmt/core.h>
+#include <fmt/format.h>
 
 void EspReader::RecordIterator::next() {
     std::string type;
     type.resize(4);
     ifStream->read(type.data(), 4);
 
-    if (ifStream->tellg() == EOF) {
+    if (ifStream->gcount() == 0 && ifStream->eof()) {
         nextRecordStart = EOF;
         current = std::nullopt;
         return;
+    }
+    if (ifStream->fail()) {
+        throw std::runtime_error("Unexpected end of file while reading record type");
     }
 
     // Intended as a sanity check - are we actually reading something that looks like an ESP/ESM?
@@ -27,8 +31,17 @@ void EspReader::RecordIterator::next() {
 
     uint32_t length, header, flags;
     ifStream->read((char*)&length, sizeof(uint32_t));
+    if (ifStream->fail()) {
+        throw std::runtime_error("Unexpected end of file while reading record length");
+    }
     ifStream->read((char*)&header, sizeof(uint32_t));
+    if (ifStream->fail()) {
+        throw std::runtime_error("Unexpected end of file while reading record header");
+    }
     ifStream->read((char*)&flags, sizeof(uint32_t));
+    if (ifStream->fail()) {
+        throw std::runtime_error("Unexpected end of file while reading record flags");
+    }
     nextRecordStart = ifStream->tellg() + std::streampos(length);
     if (nextRecordStart > fileSize) {
         throw std::runtime_error(fmt::format(
@@ -44,12 +57,18 @@ void EspReader::SubRecordIterator::next() {
     std::string type;
     type.resize(4);
     ifStream->read(type.data(), 4);
-    assert(ifStream->good());
-    assert(isalnum(type[0]) && isalnum(type[1]) && isalnum(type[2]) && isalnum(type[3]));
+    if (!ifStream->good()) {
+        throw std::runtime_error("Unexpected end of file while reading subrecord type");
+    }
+    if (!std::all_of(type.begin(), type.end(), [](unsigned char c){ return std::isalnum(c) || c == '_'; })) {
+        throw std::runtime_error("Unexpected style of subrecord format in file: '" + type + "'");
+    }
 
     uint32_t length;
     ifStream->read((char*)&length, sizeof(uint32_t));
-    assert(ifStream->good());
+    if (!ifStream->good()) {
+        throw std::runtime_error("Unexpected end of file while reading subrecord length");
+    }
 
     nextSubRecordStart = ifStream->tellg() + std::streampos(length);
     if (nextSubRecordStart > fileSize) {

@@ -1,14 +1,17 @@
-﻿
+
 #include "GUI.h"
 #include <vector>
 #include <thread>
 #include <filesystem>
+#include <stdexcept>
+#include <algorithm>
 
 #if defined(WIN32) || defined(_WIN32) || defined(__WIN32) && !defined(__CYGWIN__)
 #include <windows.h>
 #endif
 
 #include <wx/msgdlg.h>
+#include <wx/wupdlock.h>
 
 #include <boost/property_tree/ini_parser.hpp>
 
@@ -20,20 +23,47 @@ namespace fs = std::filesystem;
 
 
 BEGIN_EVENT_TABLE(GUI, wxFrame)
-                EVT_MENU(GEN_WORKER_UPDATE, GUI::OnThreadStatusUpdate)
                 EVT_MENU(GEN_WORKER_SUCCESS, GUI::OnThreadSuccess)
                 EVT_MENU(GEN_WORKER_FAILURE, GUI::OnThreadFailure)
 
-                EVT_MENU(REGEN_WORKER_UPDATE, GUI::OnThreadStatusUpdate)
                 EVT_MENU(REGEN_WORKER_SUCCESS, GUI::OnThreadSuccess)
                 EVT_MENU(REGEN_WORKER_FAILURE, GUI::OnThreadFailure)
 
-                EVT_MENU(FIX_WORKER_UPDATE, GUI::OnThreadStatusUpdate)
                 EVT_MENU(FIX_WORKER_SUCCESS, GUI::OnThreadSuccess)
                 EVT_MENU(FIX_WORKER_FAILURE, GUI::OnThreadFailure)
+                EVT_MENU(GEN_WORKER_BASE_EVT_ID + 4, GUI::OnThreadCancelled)
+                EVT_MENU(REGEN_WORKER_BASE_EVT_ID + 4, GUI::OnThreadCancelled)
+                EVT_MENU(FIX_WORKER_BASE_EVT_ID + 4, GUI::OnThreadCancelled)
 END_EVENT_TABLE()
 
-GUI::GUI(wxWindow *parent, std::shared_ptr<spdlog::logger> logger) : GrassGen(parent), logger(logger), loadOrder(std::unique_ptr<LastModifiedLoadOrder>(new LastModifiedLoadOrder())) {
+GUI::GUI(wxWindow *parent, std::shared_ptr<spdlog::logger> logger) : GrassGen(parent), logger(logger), loadOrder(std::unique_ptr<LastModifiedLoadOrder>(new LastModifiedLoadOrder())), importTimer(this), writeTimer(this) {
+    // A shared control row remains accessible when switching operation tabs.
+    auto* original = GetSizer();
+    SetSizer(nullptr, false);
+    auto* outer = new wxBoxSizer(wxVERTICAL);
+    outer->Add(original, 1, wxEXPAND);
+    auto* row = new wxBoxSizer(wxHORIZONTAL);
+    row->AddStretchSpacer();
+    pauseWrite = new wxButton(this, wxID_ANY, "Pause");
+    stopWrite = new wxButton(this, wxID_ANY, "Stop");
+    row->Add(pauseWrite, 0, wxALL, 5);
+    row->Add(stopWrite, 0, wxALL, 5);
+    outer->Add(row, 0, wxEXPAND);
+    SetSizer(outer);
+    pauseWrite->SetToolTip("Pause or resume the current generation, regeneration or fix operation");
+    stopWrite->SetToolTip("Cancel the current operation without replacing its output");
+    pauseWrite->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        if (writeControl) writeControl->togglePause();
+        refreshWriteControls();
+    });
+    stopWrite->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        if (writeControl) writeControl->stop();
+        refreshWriteControls();
+    });
+    Bind(wxEVT_TIMER, [this](wxTimerEvent&) { pollWriteProgress(); }, writeTimer.GetId());
+    refreshWriteControls();
+    Layout();
+    Bind(wxEVT_TIMER, &GUI::OnImportTimer, this, importTimer.GetId());
     boost::property_tree::ptree settings;
     try {
         boost::property_tree::ini_parser::read_ini(SETTINGS_FILE, settings);
@@ -84,7 +114,303 @@ GUI::GUI(wxWindow *parent, std::shared_ptr<spdlog::logger> logger) : GrassGen(pa
 
 }
 
+void GUI::pollWriteProgress() {
+    if (!activeWriteWorker) return;
+    std::optional<std::pair<int, std::string>> progress;
+    {
+        std::lock_guard lock(progressMutex);
+        progress.swap(pendingProgress);
+    }
+    if (progress) {
+        auto* gauge = activeWriteWorker == GEN_WORKER_BASE_EVT_ID ? mProgBar :
+            activeWriteWorker == REGEN_WORKER_BASE_EVT_ID ? regenerateProgressBar : fixProgressBar;
+        gauge->SetValue(std::clamp(progress->first, 0, 100));
+        lastWriteStatus = wxString::FromUTF8(progress->second.c_str());
+    }
+    refreshWriteControls();
+}
+
+void GUI::refreshWriteControls() {
+    using S = WriteControl::State;
+    const auto state = writeControl ? writeControl->state() : S::Running;
+    const bool controllable = writeControl && state != S::Stopping && state != S::Committing;
+    if (pauseWrite->IsEnabled() != controllable) pauseWrite->Enable(controllable);
+    if (stopWrite->IsEnabled() != controllable) stopWrite->Enable(controllable);
+    const wxString label = state == S::Pausing || state == S::Paused ? "Resume" : "Pause";
+    if (pauseWrite->GetLabel() != label) pauseWrite->SetLabel(label);
+    if (!writeControl) return;
+    switch (state) {
+        case S::Running: mStatus->SetStatusText(lastWriteStatus); break;
+        case S::Pausing: mStatus->SetStatusText("Pausing..."); break;
+        case S::Paused: mStatus->SetStatusText(wxString("Paused - ") + lastWriteStatus); break;
+        case S::Stopping: mStatus->SetStatusText("Stopping - preserving existing output..."); break;
+        case S::Committing: mStatus->SetStatusText("Finishing - committing completed output..."); break;
+    }
+}
+
+void GUI::launchWrite(int baseId, std::function<void()> work) {
+    auto control = std::make_shared<WriteControl>();
+    writeControl = control;
+    activeWriteWorker = baseId;
+    closeAfterWrite = false;
+    lastWriteStatus = "Starting...";
+    pendingProgress.reset();
+    workerOutcome = 0;
+    workerOutcomeMessage.clear();
+    auto* gauge = baseId == GEN_WORKER_BASE_EVT_ID ? mProgBar :
+        baseId == REGEN_WORKER_BASE_EVT_ID ? regenerateProgressBar : fixProgressBar;
+    gauge->SetValue(0);
+    setControlsBusy(true);
+    refreshWriteControls();
+    try {
+        writeWorker = std::thread([this, baseId, control, work = std::move(work)] {
+            WriteControlScope scope(*control);
+            try {
+                writeCheckpoint();
+                work();
+            } catch (const WriteCancelled&) {
+                logger->info("Operation stopped by user; output not replaced");
+                workerOutcome = baseId + 4;
+                workerOutcomeMessage.clear();
+            } catch (const std::exception& e) {
+                sendFailure(baseId, e);
+            } catch (...) {
+                sendFailure(baseId, "Unknown fatal error in write operation");
+            }
+            if (workerOutcome == 0) sendFailure(baseId, "Worker returned without a result");
+            // Report completion only after generation and its local data have unwound.
+            wxCommandEvent event(wxEVT_COMMAND_MENU_SELECTED, workerOutcome);
+            event.SetString(wxString::FromUTF8(workerOutcomeMessage.c_str()));
+            wxPostEvent(this, event);
+        });
+        writeTimer.Start(100);
+    } catch (const std::exception& e) {
+        control->stop();
+        finishWrite();
+        mStatus->SetStatusText("Failed to start operation");
+        wxMessageBox(e.what(), "Something went wrong", wxICON_ERROR | wxOK, this);
+    }
+}
+
+void GUI::finishWrite() {
+    writeTimer.Stop();
+    if (writeWorker.joinable()) writeWorker.join();
+    writeControl.reset();
+    activeWriteWorker = 0;
+    setControlsBusy(false);
+    refreshWriteControls();
+}
+
+void GUI::OnThreadCancelled(wxCommandEvent& event) {
+    if (!activeWriteWorker || activeWriteWorker + 4 != event.GetId()) return;
+    const int base = activeWriteWorker;
+    auto* gauge = base == GEN_WORKER_BASE_EVT_ID ? mProgBar :
+        base == REGEN_WORKER_BASE_EVT_ID ? regenerateProgressBar : fixProgressBar;
+    gauge->SetValue(0);
+    finishWrite();
+    mStatus->SetStatusText("Stopped - existing output preserved");
+    if (closeAfterWrite) Close();
+}
+
+GUI::~GUI() {
+    writeTimer.Stop();
+    if (writeControl) writeControl->stop();
+    if (writeWorker.joinable()) writeWorker.join();
+    importTimer.Stop();
+    Unbind(wxEVT_TIMER, &GUI::OnImportTimer, this, importTimer.GetId());
+    // The read-only task never owns a window pointer. Forced destruction can
+    // abandon its cancelled shared state without a callback into this frame.
+    importTask.reset();
+}
+
+void GUI::setControlsBusy(bool busy) {
+    if (busy) {
+        if (!busyControlStates.empty()) return;
+        const std::vector<wxWindow*> controls{
+            mImport, mImportOpenMW, mAddPluginFromFile, mRemove, mReset, mMorrowindLocation, mModList,
+            mIniLoc, mOutputFile, mGenerate, regenerateConfigurationPicker, regenerateSetTargetButton,
+            regenerateTargetPicker, regenerateOutputPicker, regenerateAddBasePluginButton,
+            regenerateRemoveBaseButton, regenerateBasePlugins, regenerateIfEmpty,
+            regenerateIfFloatingCheckbox, regenerateButton, fixSetTargetButton, fixTargetPicker,
+            fixOutputPicker, fixOptions, fixButton
+        };
+        for (auto* control : controls) {
+            busyControlStates.emplace_back(control, control->IsEnabled());
+            control->Enable(false);
+        }
+    } else {
+        for (const auto& [control, enabled] : busyControlStates) control->Enable(enabled);
+        busyControlStates.clear();
+        mAddPluginFromFile->Enable(manualAddAllowed && !hasBackgroundWork());
+        wxCommandEvent selectionEvent;
+        OnModListSelect(selectionEvent);
+        OnRegenerateBasePluginSelect(selectionEvent);
+    }
+}
+
+void GUI::showImportProgress(const PluginImportSnapshot& progress) {
+    // The existing gauges remain visible whichever operation tab is selected.
+    for (auto* bar : {mProgBar, regenerateProgressBar, fixProgressBar}) {
+        if (progress.total == 0) bar->Pulse();
+        else bar->SetValue(static_cast<int>(100.0 * std::min(progress.completed, progress.total) / progress.total));
+    }
+    if (closeAfterImport) {
+        mStatus->SetStatusText("Cancelling import before closing...");
+    } else if (!progress.message.empty()) {
+        auto message = progress.message;
+        if (progress.total != 0)
+            message += " (" + std::to_string(progress.completed) + "/" + std::to_string(progress.total) + ")";
+        mStatus->SetStatusText(message);
+    }
+}
+
+void GUI::showImportError(const wxString& message) {
+    wxMessageBox(message, "Could not import plugins", wxICON_ERROR | wxOK, this);
+}
+
+bool GUI::startImport(PluginImportTask::Work work, const std::string& message, bool preserveSelection) {
+    if (hasBackgroundWork()) return false;
+    selectionsBeforeImport.clear();
+    if (preserveSelection) {
+        wxArrayInt selections;
+        mModList->GetSelections(selections);
+        for (const auto index : selections) selectionsBeforeImport.push_back(mModList->GetString(index).utf8_string());
+    }
+    setControlsBusy(true);
+    for (auto* bar : {mProgBar, regenerateProgressBar, fixProgressBar}) {
+        bar->SetValue(0);
+        bar->Pulse();
+    }
+    mStatus->SetStatusText(message);
+    try {
+        logger->info("{}", message);
+        importTask = std::make_unique<PluginImportTask>(std::move(work));
+        if (!importTimer.Start(80)) throw std::runtime_error("Could not start the import progress timer");
+        return true;
+    } catch (const std::exception& error) {
+        importTask.reset();
+        setControlsBusy(false);
+        for (auto* bar : {mProgBar, regenerateProgressBar, fixProgressBar}) bar->SetValue(0);
+        mStatus->SetStatusText("Import could not start; existing plugin list kept");
+        logger->error("Could not start plugin import: {}", error.what());
+        showImportError(error.what());
+        return false;
+    }
+}
+
+bool GUI::startOpenMwImport(const std::filesystem::path& path) {
+    return startImport([path](const PluginImportCallbacks& callbacks) {
+        return prepareOpenMwImport(path, callbacks);
+    }, "Importing plugins from OpenMW...");
+}
+
+bool GUI::startMorrowindImport(const std::filesystem::path& directory) {
+    return startImport([directory](const PluginImportCallbacks& callbacks) {
+        return prepareMorrowindImport(directory, callbacks);
+    }, "Importing plugins from Morrowind.ini...");
+}
+
+bool GUI::startAddPlugins(const std::vector<std::filesystem::path>& paths) {
+    if (hasBackgroundWork() || !manualAddAllowed || paths.empty()) return false;
+    // Clone cached descriptors without re-reading old files or altering their
+    // timestamps/order. Shared ownership makes the single-use Work copyable;
+    // only the worker consumes the independent clone, never the live GUI list.
+    auto copy = std::make_shared<std::unique_ptr<LoadOrder>>(loadOrder->clone());
+    return startImport([copy, paths](const PluginImportCallbacks& callbacks) {
+        return preparePluginAddition(std::move(*copy), paths, callbacks);
+    }, "Reading selected plugin files...", true);
+}
+
+void GUI::OnImportTimer(wxTimerEvent& event) {
+    if (!importTask) return;
+    const auto progress = importTask->snapshot();
+    if (!progress.finished) {
+        showImportProgress(progress);
+        return;
+    }
+    importTimer.Stop();
+    auto result = importTask->takeResult();
+    importTask.reset();
+    if (closeAfterImport) {
+        // A close request discards even a result that finished just before the
+        // request. No partial or cancelled import replaces the user's list.
+        closeAfterImport = false;
+        setControlsBusy(false);
+        Close();
+        return;
+    }
+    if (!progress.error.empty()) {
+        setControlsBusy(false);
+        for (auto* bar : {mProgBar, regenerateProgressBar, fixProgressBar}) bar->SetValue(0);
+        mStatus->SetStatusText("Import failed; existing plugin list kept");
+        logger->error("Plugin import failed:\n{}", progress.error);
+        logger->flush();
+        showImportError(progress.error);
+        return;
+    }
+    if (progress.cancelled || !result.has_value()) {
+        setControlsBusy(false);
+        for (auto* bar : {mProgBar, regenerateProgressBar, fixProgressBar}) bar->SetValue(0);
+        mStatus->SetStatusText("Import cancelled; existing plugin list kept");
+        return;
+    }
+    if (result->requestConfig != ImportConfigSelection::None) {
+        setControlsBusy(false);
+        for (auto* bar : {mProgBar, regenerateProgressBar, fixProgressBar}) bar->SetValue(0);
+        mStatus->SetStatusText(result->message);
+        if (result->requestConfig == ImportConfigSelection::OpenMW) {
+            wxFileDialog dialog(this, "Select your OpenMW openmw.cfg", wxEmptyString, wxEmptyString,
+                _("OpenMW openmw.cfg (*.cfg)|*.cfg|"), wxFD_OPEN);
+            if (dialog.ShowModal() == wxID_OK) startOpenMwImport(dialog.GetPath().utf8_string());
+            else mStatus->SetStatusText("Import cancelled; existing plugin list kept");
+        } else {
+            wxFileDialog dialog(this, "Select your Morrowind ini file", wxEmptyString, wxEmptyString,
+                _("Morrowind ini file (*.ini)|*.ini|"), wxFD_OPEN);
+            if (dialog.ShowModal() == wxID_OK) {
+                morrowindDirectory = fs::path(dialog.GetPath().utf8_string()).parent_path();
+                startMorrowindImport(morrowindDirectory);
+            } else mStatus->SetStatusText("Import cancelled; existing plugin list kept");
+        }
+        return;
+    }
+
+    wxArrayString names;
+    names.Alloc(result->loadOrder->get().size());
+    for (const auto& item : result->loadOrder->get()) names.Add(item->fileName);
+    {
+        wxWindowUpdateLocker lock(mModList);
+        mModList->Set(names); // One UI-thread batch instead of thousands of repainting Appends.
+        loadOrder = std::move(result->loadOrder);
+        manualAddAllowed = result->allowManualAdd;
+        for (const auto& name : selectionsBeforeImport) {
+            const auto index = mModList->FindString(name);
+            if (index != wxNOT_FOUND) mModList->SetSelection(index);
+        }
+    }
+    selectionsBeforeImport.clear();
+    setControlsBusy(false);
+    for (auto* bar : {mProgBar, regenerateProgressBar, fixProgressBar}) bar->SetValue(100);
+    mStatus->SetStatusText(result->message);
+    logger->info("{}", result->message);
+}
+
 void GUI::OnClose(wxCloseEvent& event) {
+    if (importTask) {
+        importTask->cancel();
+        if (event.CanVeto()) {
+            closeAfterImport = true;
+            mStatus->SetStatusText("Cancelling import before closing...");
+            event.Veto();
+            return;
+        }
+    }
+    if (activeWriteWorker != 0 && event.CanVeto()) {
+        closeAfterWrite = true;
+        writeControl->stop();
+        refreshWriteControls();
+        event.Veto();
+        return;
+    }
     boost::property_tree::ptree settings;
     settings.add("Generate.Configuration", mIniLoc->GetPath().utf8_string());
     settings.add("Generate.Output", mOutputFile->GetPath().utf8_string());
@@ -109,6 +435,7 @@ void GUI::OnClose(wxCloseEvent& event) {
 }
 
 void GUI::OnSetMorrowindLocationPress(wxCommandEvent &event) {
+    if (hasBackgroundWork()) return;
     auto dialog = wxFileDialog(
             this,
             "Select your Morrowind ini file",
@@ -125,71 +452,15 @@ void GUI::OnSetMorrowindLocationPress(wxCommandEvent &event) {
 }
 
 void GUI::OnImportPress(wxCommandEvent &event) {
-    if (!fs::exists(morrowindDirectory)) {
-        OnSetMorrowindLocationPress(event);
-    }
-    fs::path iniPath = morrowindDirectory / "Morrowind.ini";
-
-    std::vector<std::string> plugins;
-    try {
-        plugins = loadMwIni(iniPath);
-    } catch (boost::property_tree::ini_parser_error& e) {
-        wxMessageBox("Could not load the ini file at: " + iniPath.string() + ". " + e.what(), wxT("Something went wrong"), wxICON_ERROR);
-        return;
-    }
-
-    std::vector<fs::path> pluginPaths;
-    for (const auto &plugin: plugins) {
-        auto filePath = morrowindDirectory / "Data Files" / plugin;
-        if (!fs::exists(filePath)) {
-            wxMessageBox(plugin + " was referenced in the ini file, but it doesn't exist at the path: " + filePath.string(), wxT("Something went wrong"),
-                         wxICON_ERROR);
-            return;
-        }
-        pluginPaths.push_back(morrowindDirectory / "Data Files" / plugin);
-    }
-
-    mModList->Clear();
-    loadOrder = std::unique_ptr<LoadOrder>(new LastModifiedLoadOrder());
-    mAddPluginFromFile->Enable();
-    loadOrder->insert(pluginPaths);
-    for (const auto &item: loadOrder->get()) {
-        mModList->Append(item->fileName);
-    }
-    assert(loadOrder->get().size() == mModList->GetCount());
+    startMorrowindImport(morrowindDirectory);
 }
 
 void GUI::OnImportOpenMwPress(wxCommandEvent &event) {
-    auto cfgPath = getOpenMwCfgPath();
-    if (cfgPath.empty()) {
-        auto dialog = wxFileDialog(
-                this,
-                "Select your OpenMW openmw.cfg",
-                wxEmptyString,
-                wxEmptyString,
-                _("OpenMW openmw.cfg  (*.cfg)|*.cfg|"),
-                wxFD_OPEN
-        );
-        if (dialog.ShowModal() != wxID_OK) {
-            return;
-        }
-        cfgPath = dialog.GetPath().utf8_string();
-    }
-
-    auto cfg = loadOpenMwCfg(cfgPath);
-    auto paths = filterSupportedPlugins(resolveOpenMwPluginPaths(cfg));
-
-    loadOrder = std::unique_ptr<LoadOrder>(new FixedLoadOrder());
-    mModList->Clear();
-    mAddPluginFromFile->Enable(false);
-    loadOrder->insert(paths);
-    for (const auto &item: loadOrder->get()) {
-        mModList->Append(item->fileName);
-    }
-    assert(mModList->GetCount() == loadOrder->get().size());
+    startOpenMwImport();
 }
 
 void GUI::OnAddPress(wxCommandEvent &event) {
+    if (hasBackgroundWork() || !manualAddAllowed) return;
     auto dialog = wxFileDialog(
             this,
             wxASCII_STR(wxFileSelectorPromptStr),
@@ -209,19 +480,11 @@ void GUI::OnAddPress(wxCommandEvent &event) {
     for (const auto &s: paths) {
         fsPaths.push_back(s.utf8_string());
     }
-    loadOrder->insert(fsPaths);
-
-    int i = 0;
-    for (const auto &item: loadOrder->get()) {
-        if (mModList->FindString(item->fileName) == -1) {
-            mModList->Insert(item->fileName, i);
-        }
-        ++i;
-    }
-    assert(mModList->GetCount() == loadOrder->get().size());
+    startAddPlugins(fsPaths);
 }
 
 void GUI::OnRemovePress(wxCommandEvent &event) {
+    if (hasBackgroundWork()) return;
     wxArrayInt selections;
     mModList->GetSelections(selections);
 
@@ -236,17 +499,19 @@ void GUI::OnRemovePress(wxCommandEvent &event) {
         loadOrder->remove(mModList->GetString(sel).utf8_string());
         mModList->Delete(sel);
     }
-    assert(mModList->GetCount() == loadOrder->get().size());
+    if (mModList->GetCount() != loadOrder->get().size()) { throw std::runtime_error("Internal error: load order and mod list are out of sync"); }
 
     // an empty list or removing a selected item (and hence deselecting) doesn't trigger this event handler
     OnModListSelect(event);
 }
 
 void GUI::OnResetPress(wxCommandEvent &event) {
+    if (hasBackgroundWork()) return;
     loadOrder = std::unique_ptr<LoadOrder>(new LastModifiedLoadOrder());
+    manualAddAllowed = true;
     mAddPluginFromFile->Enable();
     mModList->Clear();
-    assert(mModList->GetCount() == loadOrder->get().size());
+    if (mModList->GetCount() != loadOrder->get().size()) { throw std::runtime_error("Internal error: load order and mod list are out of sync"); }
 
     // clearing the mod list (and hence deselecting) doesn't trigger this event handler
     OnModListSelect(event);
@@ -254,6 +519,7 @@ void GUI::OnResetPress(wxCommandEvent &event) {
 
 
 void GUI::OnGenPress(wxCommandEvent &event) {
+    if (hasBackgroundWork()) return;
     std::vector<fs::path> files;
     for (const auto &item: loadOrder->get()) {
         files.push_back(item->path);
@@ -278,23 +544,23 @@ void GUI::OnGenPress(wxCommandEvent &event) {
         return;
     }
 
-    mGenerate->Enable(false);
-    std::thread thread([=, this] {
-        Generator generator(
-                logger,
-                [&](int progress, const std::string& message) { return this->sendStatusUpdate(GEN_WORKER_BASE_EVT_ID, progress, message); },
-                [&](const std::string& message) { return this->sendSuccess(GEN_WORKER_BASE_EVT_ID, message); },
-                [&](const std::exception& exception) { return this->sendFailure(GEN_WORKER_BASE_EVT_ID, exception); },
-                iniPath,
-                files,
-                outPath,
-                time(nullptr));
-        generator.generate();
+    const auto openMwConfig = loadOrder->getSourceConfig();
+    launchWrite(GEN_WORKER_BASE_EVT_ID, [=, this] {
+            Generator generator(
+                    logger,
+                    [&](int progress, const std::string& message) { return this->sendStatusUpdate(GEN_WORKER_BASE_EVT_ID, progress, message); },
+                    [&](const std::string& message) { return this->sendSuccess(GEN_WORKER_BASE_EVT_ID, message); },
+                    [&](const std::exception& exception) { return this->sendFailure(GEN_WORKER_BASE_EVT_ID, exception); },
+                    iniPath,
+                    files,
+                    outPath,
+                    time(nullptr), openMwConfig);
+            generator.generate();
     });
-    thread.detach();
 }
 
 void GUI::OnRegenerateStart(wxCommandEvent &event) {
+    if (hasBackgroundWork()) return;
     std::vector<fs::path> files;
     for (const auto &item: loadOrder->get()) {
         files.push_back(item->path);
@@ -344,24 +610,24 @@ void GUI::OnRegenerateStart(wxCommandEvent &event) {
     regenerateOptions.regenerateIfFloatingGroundcover = regenerateIfFloatingCheckbox->GetValue();
     regenerateOptions.regenerateWhenEmpty = regenerateIfEmpty->GetValue();
 
-    regenerateButton->Enable(false);
-    std::thread thread([=, this] {
-        Generator generator(
-                logger,
-                [&](int progress, const std::string& message) { return this->sendStatusUpdate(REGEN_WORKER_BASE_EVT_ID, progress, message); },
-                [&](const std::string& message) { return this->sendSuccess(REGEN_WORKER_BASE_EVT_ID, message); },
-                [&](const std::exception& exception) { return this->sendFailure(REGEN_WORKER_BASE_EVT_ID, exception); },
-                iniPath,
-                files,
-                output,
-                time(nullptr));
-        generator.generateFromExisting(plugin, regenerateOptions);
+    const auto openMwConfig = loadOrder->getSourceConfig();
+    launchWrite(REGEN_WORKER_BASE_EVT_ID, [=, this] {
+            Generator generator(
+                    logger,
+                    [&](int progress, const std::string& message) { return this->sendStatusUpdate(REGEN_WORKER_BASE_EVT_ID, progress, message); },
+                    [&](const std::string& message) { return this->sendSuccess(REGEN_WORKER_BASE_EVT_ID, message); },
+                    [&](const std::exception& exception) { return this->sendFailure(REGEN_WORKER_BASE_EVT_ID, exception); },
+                    iniPath,
+                    files,
+                    output,
+                    time(nullptr), openMwConfig);
+            generator.generateFromExisting(plugin, regenerateOptions);
     });
-    thread.detach();
 }
 
 
 void GUI::OnFixStart( wxCommandEvent& event ) {
+    if (hasBackgroundWork()) return;
     std::vector<fs::path> files;
     for (const auto &item: loadOrder->get()) {
         files.push_back(item->path);
@@ -399,21 +665,19 @@ void GUI::OnFixStart( wxCommandEvent& event ) {
         }
     }
 
-    fixButton->Enable(false);
-    std::thread thread([=, this] {
-        PositionUpdater positionUpdater(
-                logger,
-                [&](int progress, const std::string& message) { return this->sendStatusUpdate(FIX_WORKER_BASE_EVT_ID, progress, message); },
-                [&](const std::string& message) { return this->sendSuccess(FIX_WORKER_BASE_EVT_ID, message); },
-                [&](const std::exception& exception) { return this->sendFailure(FIX_WORKER_BASE_EVT_ID, exception); },
-                files,
-                plugin,
-                output
-        );
+    launchWrite(FIX_WORKER_BASE_EVT_ID, [=, this] {
+            PositionUpdater positionUpdater(
+                    logger,
+                    [&](int progress, const std::string& message) { return this->sendStatusUpdate(FIX_WORKER_BASE_EVT_ID, progress, message); },
+                    [&](const std::string& message) { return this->sendSuccess(FIX_WORKER_BASE_EVT_ID, message); },
+                    [&](const std::exception& exception) { return this->sendFailure(FIX_WORKER_BASE_EVT_ID, exception); },
+                    files,
+                    plugin,
+                    output
+            );
 
-        positionUpdater.fix(operationIsDelete);
+            positionUpdater.fix(operationIsDelete);
     });
-    thread.detach();
 }
 
 std::optional<std::string> GUI::getRegKey(const char* pos, const char* name) {

@@ -29,9 +29,18 @@ std::set<std::string> LastModifiedLoadOrder::getDependencies(const fs::path& pat
     return dependencies;
 }
 
-void LastModifiedLoadOrder::insert(const std::vector<fs::path>& paths) {
+std::unique_ptr<LoadOrder> LastModifiedLoadOrder::clone() const {
+    auto result = std::make_unique<LastModifiedLoadOrder>();
+    for (const auto& item : loadOrder) result->loadOrder.push_back(std::make_unique<Plugin>(*item));
+    result->setSourceConfig(getSourceConfig());
+    return result;
+}
+
+void LastModifiedLoadOrder::insert(const std::vector<fs::path>& paths, const LoadOrderProgress& progress) {
+    std::size_t completed = 0;
     for (const auto &path: paths) {
         std::string fileName = path.filename().string();
+        if (progress) progress(completed, paths.size(), "Reading plugin details: " + fileName);
 
         remove(fileName);
         loadOrder.push_back(std::make_unique<Plugin>(Plugin{
@@ -41,8 +50,9 @@ void LastModifiedLoadOrder::insert(const std::vector<fs::path>& paths) {
                 .lastModified = last_write_time(path),
                 .dependencies = isEsp(path) ? std::set<std::string>() : getDependencies(path),
         }));
+        if (progress) progress(++completed, paths.size(), "Read plugin details: " + fileName);
     }
-    topologicalSort();
+    topologicalSort(progress);
 }
 
 void LastModifiedLoadOrder::remove(const std::string& fileName) {
@@ -57,7 +67,8 @@ void LastModifiedLoadOrder::topologicalSortImpl(
         std::set<std::string>& pluginsAdded,
         std::vector<std::unique_ptr<Plugin>>& inputQueue,
         std::vector<std::unique_ptr<Plugin>>& newLoadOrder,
-        std::function<bool(std::unique_ptr<Plugin>&)> predicate
+        std::function<bool(std::unique_ptr<Plugin>&)> predicate,
+        const LoadOrderProgress& progress
 ) {
     auto comp = [](const std::unique_ptr<Plugin>& a, const std::unique_ptr<Plugin>& b) {
         return std::tie(a->isEsp, a->lastModified) > std::tie(b->isEsp, b->lastModified);
@@ -65,6 +76,7 @@ void LastModifiedLoadOrder::topologicalSortImpl(
     std::priority_queue<std::unique_ptr<Plugin>, std::vector<std::unique_ptr<Plugin>>, decltype(comp)> queue(comp);
 
     do {
+        if (progress) progress(0, 0, "Sorting plugin dependencies");
         while (!queue.empty()) {
             pluginsAdded.insert(queue.top().get()->path.filename().string());
             newLoadOrder.push_back(std::move(const_cast<std::unique_ptr<Plugin>&>(queue.top())));
@@ -90,7 +102,8 @@ void LastModifiedLoadOrder::topologicalSortImpl(
     } while (!queue.empty());
 }
 
-void LastModifiedLoadOrder::topologicalSort() {
+void LastModifiedLoadOrder::topologicalSort(const LoadOrderProgress& progress) {
+    if (progress) progress(0, 0, "Sorting plugin dependencies");
     std::set<std::string> allPluginNames;
     std::set<std::string> allDependencies;
     for (const auto &item: loadOrder) {
@@ -103,8 +116,8 @@ void LastModifiedLoadOrder::topologicalSort() {
                         std::inserter(pluginsAdded, pluginsAdded.end()));
 
     std::vector<std::unique_ptr<Plugin>> newLoadOrder;
-    topologicalSortImpl(pluginsAdded, loadOrder, newLoadOrder, [](auto& item) { return !item->isEsp; });
-    topologicalSortImpl(pluginsAdded, loadOrder, newLoadOrder, [](auto& item) { return item->isEsp; });
+    topologicalSortImpl(pluginsAdded, loadOrder, newLoadOrder, [](auto& item) { return !item->isEsp; }, progress);
+    topologicalSortImpl(pluginsAdded, loadOrder, newLoadOrder, [](auto& item) { return item->isEsp; }, progress);
 
     if (!loadOrder.empty()) {
         throw std::runtime_error("Un-sortable list of plugins. A cycle exists in the dependencies");
@@ -115,13 +128,22 @@ void LastModifiedLoadOrder::topologicalSort() {
               std::back_inserter(loadOrder));
 }
 
-void FixedLoadOrder::insert(const std::vector<fs::path> &paths) {
+std::unique_ptr<LoadOrder> FixedLoadOrder::clone() const {
+    auto result = std::make_unique<FixedLoadOrder>();
+    for (const auto& item : loadOrder) result->loadOrder.push_back(std::make_unique<Plugin>(*item));
+    result->setSourceConfig(getSourceConfig());
+    return result;
+}
+
+void FixedLoadOrder::insert(const std::vector<fs::path> &paths, const LoadOrderProgress& progress) {
     if (!loadOrder.empty()) {
         throw std::runtime_error("Cannot insert more elements into a fixed load order");
     }
 
+    std::size_t completed = 0;
     for (const auto &path: paths) {
         std::string fileName = path.filename().string();
+        if (progress) progress(completed, paths.size(), "Reading plugin details: " + fileName);
 
         loadOrder.push_back(std::make_unique<Plugin>(Plugin{
                 .fileName = fileName,
@@ -130,6 +152,7 @@ void FixedLoadOrder::insert(const std::vector<fs::path> &paths) {
                 .lastModified = last_write_time(path),
                 .dependencies = std::set<std::string>(),
         }));
+        if (progress) progress(++completed, paths.size(), "Read plugin details: " + fileName);
     }
 }
 

@@ -1,6 +1,7 @@
 #include <wx/wxprec.h>
 #include <wx/wx.h>
 #include <wx/msgdlg.h>
+#include <exception>
 
 #include "spdlog/async.h"
 #include "spdlog/sinks/basic_file_sink.h"
@@ -24,10 +25,26 @@ public:
 
         logger->info("MW Groundcover Generator - {}", PROJECT_VERSION);
 
-        GUI *ui = new GUI(nullptr, logger);
-        ui->Show();
+        try {
+            GUI *ui = new GUI(nullptr, logger);
+            ui->Show();
 
-        ui->SetTitle(ui->GetTitle() + " " + PROJECT_VERSION);
+            ui->SetTitle(ui->GetTitle() + " " + PROJECT_VERSION);
+        } catch (const std::exception& e) {
+            wxMessageBox(e.what(), wxT("Something went wrong"), wxICON_ERROR | wxOK);
+            if (logger) {
+                logger->critical("Failed to initialise GUI: {}", e.what());
+                logger->flush();
+            }
+            return false;
+        } catch (...) {
+            wxMessageBox("Unknown fatal error while starting MW Groundcover Generator", wxT("Something went wrong"), wxICON_ERROR | wxOK);
+            if (logger) {
+                logger->critical("Failed to initialise GUI: unknown fatal error");
+                logger->flush();
+            }
+            return false;
+        }
 
         return true;
     }
@@ -35,15 +52,24 @@ public:
     virtual bool OnExceptionInMainLoop() {
         try {
             throw;
-        } catch (std::exception &e) {
-            wxMessageBox(e.what(), wxT("Something went wrong"), wxICON_ERROR);
+        } catch (const std::exception &e) {
+            wxMessageBox(e.what(), wxT("Something went wrong"), wxICON_ERROR | wxOK);
 
             if (logger) {
                 logger->critical("Got exception in main loop: {}", e.what());
                 logger->flush();
             }
+        } catch (...) {
+            wxMessageBox("Unknown fatal error in the GUI event loop", wxT("Something went wrong"), wxICON_ERROR | wxOK);
+
+            if (logger) {
+                logger->critical("Got unknown exception in main loop");
+                logger->flush();
+            }
         }
-        return false;
+
+        // Keep the application open after reporting the error.
+        return true;
     }
 };
 

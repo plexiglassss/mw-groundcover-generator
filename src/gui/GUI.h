@@ -1,4 +1,4 @@
-﻿#ifndef __GUI__
+#ifndef __GUI__
 #define __GUI__
 
 #define GEN_WORKER_BASE_EVT_ID 60000
@@ -17,13 +17,18 @@
 #define FIX_WORKER_FAILURE FIX_WORKER_BASE_EVT_ID + 3
 
 #include <filesystem>
+#include <thread>
+#include "logic/WriteControl.h"
 #include <optional>
+#include <stdexcept>
 
 #include <wx/msgdlg.h>
+#include <wx/timer.h>
 #include <boost/algorithm/string/join.hpp>
 #include "spdlog/spdlog.h"
 
 #include "logic/LoadOrder.h"
+#include "logic/PluginImport.h"
 
 #include "GrassGen.h"
 
@@ -37,35 +42,74 @@ private:
 
     std::filesystem::path morrowindDirectory;
     std::unique_ptr<LoadOrder> loadOrder;
+    std::unique_ptr<PluginImportTask> importTask;
+    wxTimer importTimer;
+    bool closeAfterImport = false;
+    bool manualAddAllowed = true;
+    int activeWriteWorker = 0;
+    std::shared_ptr<WriteControl> writeControl;
+    std::thread writeWorker;
+    wxTimer writeTimer;
+    wxButton* pauseWrite = nullptr;
+    wxButton* stopWrite = nullptr;
+    bool closeAfterWrite = false;
+    wxString lastWriteStatus;
+    std::mutex progressMutex;
+    std::optional<std::pair<int, std::string>> pendingProgress;
+    // Only the writer thread touches its terminal outcome until it exits.
+    int workerOutcome = 0;
+    std::string workerOutcomeMessage;
+    void pollWriteProgress();
+    void refreshWriteControls();
+    void launchWrite(int baseId, std::function<void()> work);
+    void finishWrite();
+    void OnThreadCancelled(wxCommandEvent& event);
+    std::vector<std::pair<wxWindow*, bool>> busyControlStates;
+    std::vector<std::string> selectionsBeforeImport;
+
+    bool hasBackgroundWork() const { return importTask != nullptr || activeWriteWorker != 0; }
+    bool startImport(PluginImportTask::Work work, const std::string& message, bool preserveSelection = false);
+    void setControlsBusy(bool busy);
+    void showImportProgress(const PluginImportSnapshot& progress);
+    void OnImportTimer(wxTimerEvent& event);
 
     std::optional<std::string> getRegKey(const char* pos, const char* name);
 
     std::vector<std::string> getNestedExceptionMessages(const std::exception& e);
 
 protected:
+    // Path-based entry points keep file dialogs on the UI thread and allow the
+    // same asynchronous workflow to be exercised by the GUI regression harness.
+    bool startOpenMwImport(const std::filesystem::path& path = {});
+    bool startMorrowindImport(const std::filesystem::path& directory);
+    bool startAddPlugins(const std::vector<std::filesystem::path>& paths);
+    bool isImportRunning() const { return importTask != nullptr; }
+    virtual void showImportError(const wxString& message);
+
     void sendStatusUpdate(int baseId, int progressPercent, const std::string &message) {
-        wxCommandEvent evt(wxEVT_COMMAND_MENU_SELECTED, baseId + 1);
-        evt.SetInt(progressPercent);
-        evt.SetString(message);
-        wxPostEvent(this, evt);
+        std::lock_guard lock(progressMutex);
+        pendingProgress = std::make_pair(progressPercent, message);
     }
 
     void sendSuccess(int baseId, const std::string& message) {
-        wxCommandEvent evt(wxEVT_COMMAND_MENU_SELECTED, baseId + 2);
-        evt.SetString(message);
-        wxPostEvent(this, evt);
+        workerOutcome = baseId + 2;
+        workerOutcomeMessage = message;
     }
 
     void sendFailure(int baseId, const std::exception& exception) {
-        wxCommandEvent evt(wxEVT_COMMAND_MENU_SELECTED, baseId + 3);
         auto messages = getNestedExceptionMessages(exception);
         auto stringMessage = boost::algorithm::join(messages, "\n");
 
-        logger->error("Saw failure from thread:\n {}", stringMessage);
+        logger->error("Saw failure from worker thread:\n{}", stringMessage);
         logger->flush();
 
-        evt.SetString(stringMessage);
-        wxPostEvent(this, evt);
+        workerOutcome = baseId + 3;
+        workerOutcomeMessage = std::move(stringMessage);
+    }
+
+    void sendFailure(int baseId, const std::string& message) {
+        std::runtime_error exception(message);
+        sendFailure(baseId, exception);
     }
 
     std::pair<wxGauge*, wxButton*> getProgressBarAndButton(const wxEvent& event) {
@@ -86,25 +130,24 @@ protected:
         throw std::runtime_error("unknown event id");
     }
 
-    void OnThreadStatusUpdate(wxCommandEvent &event) {
-        getProgressBarAndButton(event).first->SetValue(event.GetInt());
-        mStatus->SetStatusText(event.GetString());
-    }
-
     void OnThreadSuccess(wxCommandEvent &event) {
+        if (!activeWriteWorker || event.GetId() != activeWriteWorker + 2) return;
         auto barAndButton = getProgressBarAndButton(event);
         barAndButton.first->SetValue(100);
         mStatus->SetStatusText(event.GetString());
-        barAndButton.second->Enable(true);
+        finishWrite();
+        if (closeAfterWrite) Close();
     }
 
     void OnThreadFailure(wxCommandEvent &event) {
+        if (!activeWriteWorker || event.GetId() != activeWriteWorker + 3) return;
         auto barAndButton = getProgressBarAndButton(event);
-        barAndButton.second->Enable(true);
         barAndButton.first->SetValue(0);
         mStatus->SetStatusText("Failed");
+        finishWrite();
 
-        wxMessageBox(event.GetString(), wxT("Something went wrong"), wxICON_ERROR);
+        wxMessageBox(event.GetString(), wxT("Something went wrong"), wxICON_ERROR | wxOK, this);
+        if (closeAfterWrite) Close();
     }
 
     // Handlers for GrassGen events.
@@ -120,7 +163,7 @@ protected:
     void OnModListSelect(wxCommandEvent &event) override {
         wxArrayInt selections;
         mModList->GetSelections(selections);
-        bool hasSelection = !selections.empty();
+        bool hasSelection = !hasBackgroundWork() && !selections.empty();
 
         mRemove->Enable(hasSelection);
 
@@ -133,6 +176,7 @@ protected:
     void OnGenPress(wxCommandEvent &event) override;
 
     void OnRegenerateSetTarget( wxCommandEvent& event ) override {
+        if (hasBackgroundWork()) return;
         wxArrayInt selections;
         mModList->GetSelections(selections);
         if (selections.empty()) {
@@ -153,12 +197,13 @@ protected:
     void OnRegenerateBasePluginSelect(wxCommandEvent &event) override {
         wxArrayInt selections;
         regenerateBasePlugins->GetSelections(selections);
-        bool hasSelection = !selections.empty();
+        bool hasSelection = !hasBackgroundWork() && !selections.empty();
 
         regenerateRemoveBaseButton->Enable(hasSelection);
     }
 
     void OnRegenerateAddToList( wxCommandEvent& event ) override {
+        if (hasBackgroundWork()) return;
         wxArrayInt selections;
         mModList->GetSelections(selections);
 
@@ -171,6 +216,7 @@ protected:
     }
 
     void OnRegenerateRemoveFromList( wxCommandEvent& event ) override {
+        if (hasBackgroundWork()) return;
         wxArrayInt selections;
         regenerateBasePlugins->GetSelections(selections);
 
@@ -192,6 +238,7 @@ protected:
     void OnRegenerateStart( wxCommandEvent& event ) override;
 
     void OnFixSetTarget( wxCommandEvent& event ) override {
+        if (hasBackgroundWork()) return;
         wxArrayInt selections;
         mModList->GetSelections(selections);
         if (selections.empty()) {
@@ -218,6 +265,7 @@ DECLARE_EVENT_TABLE()
 public:
     /** Constructor */
     GUI(wxWindow *parent, std::shared_ptr<spdlog::logger> logger);
+    ~GUI() override;
 };
 
 #endif // __GUI__

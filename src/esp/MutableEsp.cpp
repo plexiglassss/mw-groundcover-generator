@@ -1,3 +1,4 @@
+#include "logic/WriteControl.h"
 #include "MutableEsp.h"
 
 std::optional<std::string> emptyStringToEmptyOptional2(const std::string& s) {
@@ -103,6 +104,7 @@ void MutableCell::save(EspWriter& writer) const {
 
     int frmr = 1;
     for (const auto& ref: references) {
+        writeCheckpoint();
         ref.save(recordWriter, frmr++);
     }
 
@@ -111,6 +113,7 @@ void MutableCell::save(EspWriter& writer) const {
 
 void MutableCell::load(const EspReader::Record& record) {
     for (auto iter = record.begin(); iter != record.end(); ++iter) {
+        writeCheckpoint();
         auto subRecord = *iter;
         if (subRecord.type == "DATA") {
             data = subRecord.read<CellData>();
@@ -259,6 +262,7 @@ void MutableEsp::load(const std::filesystem::path& path) {
     ++iter;
 
     for (; iter != reader.end(); ++iter) {
+        writeCheckpoint();
         switch ((*iter).type.toInt()) {
             case toRecordTypeInt("CELL"): {
                 auto cell = std::make_unique<MutableCell>(MutableCell(*iter));
@@ -291,15 +295,19 @@ void MutableEsp::save(const std::filesystem::path& path) {
     header.save(writer, recordCount);
 
     for (const auto& record: statics) {
+        writeCheckpoint();
         record.second->save(writer);
     }
     for (const auto& cell: exteriorCells) {
+        writeCheckpoint();
         cell.second->save(writer);
     }
     for (const auto& cell: interiorCells) {
+        writeCheckpoint();
         cell.second->save(writer);
     }
     for (const auto& record: otherRecords) {
+        writeCheckpoint();
         record.save(writer);
     }
 

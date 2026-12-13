@@ -5,8 +5,14 @@
 #include <vector>
 #include <set>
 #include <functional>
+#include <memory>
+#include <utility>
 
 namespace fs = std::filesystem;
+
+// A zero total denotes an indeterminate phase such as dependency sorting.
+// Import workers may throw from this callback to cancel their private copy.
+using LoadOrderProgress = std::function<void(std::size_t, std::size_t, const std::string&)>;
 
 struct Plugin {
     const std::string fileName;
@@ -17,10 +23,17 @@ struct Plugin {
 };
 
 class LoadOrder {
+    fs::path sourceConfig;
 public:
+    // Keep the exact imported configuration with worker clones, so geometry
+    // lookup resolves the same resource folders chosen by the user.
+    const fs::path& getSourceConfig() const { return sourceConfig; }
+    void setSourceConfig(fs::path path) { sourceConfig = std::move(path); }
     virtual ~LoadOrder() { };
 
-    virtual void insert(const std::vector<fs::path>& paths) = 0;
+    virtual void insert(const std::vector<fs::path>& paths, const LoadOrderProgress& progress = {}) = 0;
+
+    virtual std::unique_ptr<LoadOrder> clone() const = 0;
 
     virtual void remove(const std::string& fileName) = 0;
 
@@ -33,7 +46,9 @@ class LastModifiedLoadOrder : public LoadOrder {
 public:
     ~LastModifiedLoadOrder() {}
 
-    void insert(const std::vector<fs::path>& paths) override;
+    void insert(const std::vector<fs::path>& paths, const LoadOrderProgress& progress = {}) override;
+
+    std::unique_ptr<LoadOrder> clone() const override;
 
     void remove(const std::string& fileName) override;
 
@@ -47,13 +62,14 @@ public:
 private:
     std::vector<std::unique_ptr<Plugin>> loadOrder;
 
-    void topologicalSort();
+    void topologicalSort(const LoadOrderProgress& progress);
 
     void topologicalSortImpl(
             std::set<std::string>& pluginsAdded,
             std::vector<std::unique_ptr<Plugin>>& inputQueue,
             std::vector<std::unique_ptr<Plugin>>& newLoadOrder,
-            std::function<bool(std::unique_ptr<Plugin>&)> predicate
+            std::function<bool(std::unique_ptr<Plugin>&)> predicate,
+            const LoadOrderProgress& progress
     );
 
     std::set<std::string> getDependencies(const fs::path& path);
@@ -63,7 +79,9 @@ class FixedLoadOrder : public LoadOrder {
 public:
     ~FixedLoadOrder() {}
 
-    void insert(const std::vector<fs::path>& paths) override;
+    void insert(const std::vector<fs::path>& paths, const LoadOrderProgress& progress = {}) override;
+
+    std::unique_ptr<LoadOrder> clone() const override;
 
     void remove(const std::string& fileName) override;
 

@@ -14,6 +14,8 @@
 #include "ESCell.h"
 #include "ESLand.h"
 #include "ESLTex.h"
+#include "ContainerMetadata.h"
+#include "StaticModelMetadata.h"
 
 class GridId {
 public:
@@ -52,6 +54,7 @@ typedef std::shared_ptr<ESFile> ESFileRef;
 class ESFile {
 private:
     std::filesystem::path filePath;
+    std::vector<std::string> masters;
     /**
     * A list of exterior cells, listed by grid
     */
@@ -61,13 +64,34 @@ private:
 
     std::map<long, ESLTexRef> mLandTex;
     std::vector<ESLTexRef> mLandTexVec;
+    std::vector<ContainerMetadata> mContainerMetadata;
+    std::vector<BaseObjectIdentity> mOtherObjectIdentities;
+    std::vector<StaticModelMetadata> mStaticModels;
+    std::vector<BaseObjectIdentity> mNonStaticIdentities;
+    std::vector<StaticModelMetadata> mDoorModels;
+    std::vector<BaseObjectIdentity> mNonDoorIdentities;
 public:
 
     const std::filesystem::path& getFilePath() {
         return filePath;
     }
 
-    void loadFile(const std::filesystem::path &pFile);
+    void loadFile(const std::filesystem::path &pFile, bool collectContainerMetadata = false, bool collectStaticModels = false,
+        bool collectDoorModels = false);
+    const std::vector<std::string>& getMasters() const { return masters; }
+    const std::map<GridId, ESCellRef>& getExteriorCells() const { return mpExteriorCell; }
+    const std::vector<StaticModelMetadata>& getDoorModels() const { return mDoorModels; }
+    const std::vector<BaseObjectIdentity>& getNonDoorIdentities() const { return mNonDoorIdentities; }
+
+    const std::vector<ContainerMetadata>& getContainerMetadata() const { return mContainerMetadata; }
+    const std::vector<StaticModelMetadata>& getStaticModels() const { return mStaticModels; }
+    const std::vector<BaseObjectIdentity>& getNonStaticIdentities() const { return mNonStaticIdentities; }
+    std::set<GridId> getExteriorReferenceCellCoordinates() const {
+        std::set<GridId> result;
+        for (const auto& [grid, cell] : mpExteriorCell) result.insert(grid);
+        return result;
+    }
+    const std::vector<BaseObjectIdentity>& getOtherObjectIdentities() const { return mOtherObjectIdentities; }
 
     ESLTexRef getLTex(long id) const {
         ESLTexRef ltx = mLandTexVec.at(id);
@@ -80,8 +104,20 @@ public:
     }
 
     ESCellRef getCell(int squX, int squY) {
-        ESCellRef ref = mpExteriorCell[GridId(squX, squY)];
-        return ref;
+        auto it = mpExteriorCell.find(GridId(squX, squY));
+        if (it == mpExteriorCell.end()) {
+            return nullptr;
+        }
+        return it->second;
+    }
+
+    const std::vector<ESCellReference>& getExteriorCellReferences(int squX, int squY) const {
+        static const std::vector<ESCellReference> empty;
+        auto it = mpExteriorCell.find(GridId(squX, squY));
+        if (it == mpExteriorCell.end()) {
+            return empty;
+        }
+        return it->second->getReferences();
     }
 
     ESLandRef getLand(int squX, int squY) {

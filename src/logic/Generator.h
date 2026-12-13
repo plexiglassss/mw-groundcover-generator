@@ -5,6 +5,10 @@
 #include <filesystem>
 
 #include <boost/random/mersenne_twister.hpp>
+#include <boost/random/discrete_distribution.hpp>
+#include <unordered_map>
+#include <unordered_set>
+#include <array>
 #include "spdlog/spdlog.h"
 
 #include "esp/ESFile.h"
@@ -63,8 +67,25 @@ class Generator {
     fs::path mIniLoc;
     std::vector<fs::path> mFiles;
     fs::path mOut;
+    fs::path mOpenMwConfigPath;
 
     boost::mt19937 randomNumberSequence;
+
+    // Keys refer to immutable INI objects and are cleared before that INI dies.
+    std::unordered_map<const std::vector<ObjectPlacementPossibility>*, boost::random::discrete_distribution<>> placementDistributions;
+    struct PatchShape {
+        float existence, centerX, centerY, radius;
+        std::array<float, 20> edgeNoise{};
+    };
+    std::map<std::tuple<const PatchPlacementGroup*, int, int>, PatchShape> patchShapes;
+    struct ExclusionIndex {
+        std::unordered_set<std::string> atTexture;
+        std::vector<const PlacementExclusions*> withDistance;
+        std::map<std::pair<int, int>, bool> tileMatches;
+    };
+    std::unordered_map<const PlaceMeshesBehaviour*, ExclusionIndex> exclusionIndices;
+    bool isInsidePatchAt(float posx, float posy, const PatchPlacementGroup& patch);
+
 
     void logCellStart(const GridId& grid, const ESFileRef& landRecordFile, const std::optional<std::string>& cellName, const std::optional<std::string>& cellRegion);
     void logCellInformation(const std::vector<CellTextureLog>& cellTextureLogs);
@@ -72,6 +93,8 @@ class Generator {
     const ObjectPlacementPossibility& getPlacement(const std::vector<ObjectPlacementPossibility>& placements, const std::string& cat);
     bool isIntersecting(float circleX, float circleY, float radius, float squareCenterX, float squareCenterY, float squareWidth);
     bool isPlacedNearExcludedTexture(ESFileContainer& fc, const PlaceMeshesBehaviour& placeBehaviour, float posx, float posy);
+    bool shouldSkipDueToTextureEdgeFade(ESFileContainer& fc, const PlaceMeshesBehaviour& placeBehaviour, float posx, float posy, const std::string& currentTexturePath, const std::string& currentTextureId);
+    const PatchPlacementGroup* getPatchAt(float posx, float posy, const std::vector<PatchPlacementGroup>& patches);
 
     float getRandom(float min, float max);
 
@@ -87,7 +110,8 @@ public:
               const fs::path &configurationLocation,
               const std::vector<fs::path> &inputFiles,
               const fs::path &outputLocation,
-              unsigned randomSeed);
+              unsigned randomSeed,
+              const fs::path& openMwConfigPath = {});
 
     void generate();
     void generateFromExisting(const fs::path& existingPlugin, const RegenerateOptions& regenerateOptions);

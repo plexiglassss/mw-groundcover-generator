@@ -1,4 +1,5 @@
 #include "EspWriter.h"
+#include <stdexcept>
 
 RecordType::RecordType() : type(0) {
 #ifndef NDEBUG
@@ -68,7 +69,7 @@ SubRecordWriter::SubRecordWriter(std::ofstream* ofStream, std::variant<std::stre
 }
 
 SubRecordWriter::~SubRecordWriter() {
-    assert(closed);
+    // Destructors must not throw. close() performs strict validation and reports errors.
 }
 
 void SubRecordWriter::close() {
@@ -78,7 +79,9 @@ void SubRecordWriter::close() {
         ofStream->write((char*) &writtenLength, sizeof(uint32_t));
         ofStream->seekp(pos);
     } else {
-        assert(std::get<size_t>(lengthPosOrLength) == writtenLength);
+        if (std::get<size_t>(lengthPosOrLength) != writtenLength) {
+            throw std::runtime_error("Internal error while writing plugin: subrecord length mismatch");
+        }
     }
     closed = true;
 }
@@ -87,7 +90,7 @@ RecordWriter::RecordWriter(std::ofstream* ofStream, std::streampos recordLengthP
 }
 
 RecordWriter::~RecordWriter() {
-    assert(closed);
+    // Destructors must not throw. close() performs strict validation and reports errors.
 }
 
 SubRecordWriter RecordWriter::writeSubRecord(const RecordType& type, std::optional<size_t> length) {
@@ -135,4 +138,5 @@ RecordWriter EspWriter::writeRecord(const RecordType& type, const uint32_t& data
 
 void EspWriter::close() {
     ofStream.close();
+    if (ofStream.fail()) throw std::runtime_error("Failed to write complete output plugin");
 }

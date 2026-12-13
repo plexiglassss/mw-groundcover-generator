@@ -1,86 +1,163 @@
+#include "logic/WriteControl.h"
 #include "ESFileContainer.h"
 
 #include <optional>
+#include <stdexcept>
+#include <tuple>
+#include <array>
+#include <atomic>
 
-void ESFileContainer::loadDataFile(const std::filesystem::path &file) {
+uint64_t ESFileContainer::nextTerrainRevision() {
+    // A new container at a reused address and a later plugin load must never
+    // reuse a thread's previous slope values. Copies can share a revision
+    // because they contain the identical terrain snapshot until the next load.
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ESFileContainer::loadDataFile(const std::filesystem::path &file, bool collectContainerMetadata, bool collectStaticModels,
+    bool collectDoorModels) {
     auto esFile = ESFileRef(new ESFile());
-    esFile->loadFile(file);
+    esFile->loadFile(file, collectContainerMetadata, collectStaticModels, collectDoorModels);
+    if (collectContainerMetadata) {
+        for (const auto& metadata: esFile->getContainerMetadata()) mContainerMetadata.apply(metadata);
+        for (const auto& identity: esFile->getOtherObjectIdentities()) mContainerMetadata.markOtherObject(identity);
+    }
+    if (collectStaticModels) {
+        for (const auto& metadata : esFile->getStaticModels()) mStaticModels.apply(metadata);
+        for (const auto& identity : esFile->getNonStaticIdentities()) mStaticModels.markNonStatic(identity);
+    }
+    if (collectDoorModels) {
+        for (const auto& metadata : esFile->getDoorModels()) mDoorModels.apply(metadata);
+        for (const auto& identity : esFile->getNonDoorIdentities()) mDoorModels.markNonStatic(identity);
+    }
     mFile.push_back(esFile);
+    resolvedExteriorRefs.reset();
+    terrainRevision = nextTerrainRevision();
+    for (const auto& grid : esFile->getExteriorCellCoordinates()) {
+        writeCheckpoint();
+        landIndex.insert_or_assign(coordinateKey(grid.x, grid.y), LandRecord{esFile->getLand(grid.x, grid.y), esFile});
+        exteriorCoordinates.insert(grid);
+    }
+    for (const auto& [grid, cell] : esFile->getExteriorCells()) {
+        writeCheckpoint();
+        auto& info = cellInformationIndex[coordinateKey(grid.x, grid.y)];
+        // Empty NAMEs become nullopt in the existing reader; empty RGNN is a
+        // present value. Preserve those independent fallback rules exactly.
+        if (cell->getCellName().has_value()) info.name = cell->getCellName();
+        if (cell->getRegn().has_value()) info.region = cell->getRegn();
+    }
 }
 
-ESFileContainer::CellInformation ESFileContainer::getCellInformation(int x, int y) {
-    CellInformation info;
-    for (auto it = mFile.rbegin(); it != mFile.rend(); ++it) {
-        const auto cell = (*it)->getCell(x, y);
-        if (!cell) {
-            continue;
+void ESFileContainer::resolveExteriorReferences() {
+    if (resolvedExteriorRefs) return;
+    referenceStats = {};
+    resolvedExteriorRefs.emplace();
+    // A TES3 content FRMR is a 24-bit local number plus a 1-based MAST slot.
+    // Slot zero means the current plugin, NOT the global load-order index.
+    // Intern plugin names so two plugins with identical local numbers do not collide.
+    std::map<std::string, std::size_t> pluginIds;
+    auto intern = [&](const std::string& name) {
+        return pluginIds.try_emplace(normalizeContainerId(name), pluginIds.size()).first->second;
+    };
+    struct FileIdentity { std::size_t self; std::vector<std::size_t> masters; };
+    std::vector<FileIdentity> identities;
+    std::map<GridId, std::vector<std::pair<std::size_t, const std::vector<ESCellReference>*>>> bySourceCell;
+    for (std::size_t i = 0; i < mFile.size(); ++i) {
+        writeCheckpoint();
+        const auto& file = mFile[i];
+        const auto utf8 = file->getFilePath().filename().u8string();
+        FileIdentity identity{intern(std::string(utf8.begin(), utf8.end())), {}};
+        for (const auto& master : file->getMasters()) identity.masters.push_back(intern(master));
+        identities.push_back(std::move(identity));
+        for (const auto& [grid, cell] : file->getExteriorCells())
+            if (!cell->getReferences().empty()) bySourceCell[grid].emplace_back(i, &cell->getReferences());
+    }
+    // The engine processes normal content references in their original CELL.
+    // A moved reference keeps that identity but is leased to its CNDT target.
+    // Resolve one original cell at a time, keeping memory proportional to the
+    // active references rather than a global tree of copied reference records.
+    for (const auto& [source, blocks] : bySourceCell) {
+        writeCheckpoint();
+        using Key = std::tuple<std::size_t, uint32_t, uint32_t>;
+        std::map<Key, const ESCellReference*> winners;
+        for (const auto& [i, refs] : blocks) {
+            const auto& identity = identities[i];
+            for (const auto& ref : *refs) {
+                writeCheckpoint();
+                ++referenceStats.entries;
+                const auto slot = ref.reference >> 24;
+                const auto local = ref.reference & 0x00ffffffu;
+                std::size_t owner = identity.self;
+                uint32_t unresolvedSlot = 0;
+                if (slot != 0) {
+                    if (slot <= identity.masters.size()) owner = identity.masters[slot - 1];
+                    else {
+                        // Bad MAST index: do not let a malformed override erase
+                        // another plugin's valid object or a local reference.
+                        unresolvedSlot = slot;
+                        ++referenceStats.invalidMasterSlots;
+                    }
+                }
+                const Key key(owner, local, unresolvedSlot);
+                if (!winners.try_emplace(key, &ref).second) {
+                    winners[key] = &ref;
+                    ++referenceStats.overrides;
+                }
+            }
         }
-
-        if (!info.name.has_value() && cell->getCellName().has_value()) {
-            info.name = cell->getCellName();
-        }
-        if (!info.region.has_value() && cell->getRegn().has_value()) {
-            info.region = cell->getRegn();
-        }
-        if (info.name.has_value() && info.region.has_value()) {
-            break;
+        for (const auto& [key, ref] : winners) {
+            writeCheckpoint();
+            if (ref->deleted) { ++referenceStats.deleted; continue; }
+            GridId target = source;
+            if (ref->movedTarget) {
+                target = GridId((*ref->movedTarget)[0], (*ref->movedTarget)[1]);
+                ++referenceStats.moved;
+            }
+            (*resolvedExteriorRefs)[target].push_back(ref);
+            ++referenceStats.active;
         }
     }
-
-    return info;
 }
 
-ESLandRef ESFileContainer::getLand(int squX, int squY) {
-    if (landRefCache.has_value() && landRefCache.value().squX == squX && landRefCache.value().squY == squY) {
-        return landRefCache.value().value;
-    }
-
-    ESLandRef land = nullptr;
-    for (auto it = mFile.rbegin(); it != mFile.rend(); ++it) {
-        if ((*it)->landExists(squX, squY)) {
-            land = (*it)->getLand(squX, squY);
-            break;
-        }
-    }
-
-    landRefCache = std::optional<SquareCache<ESLandRef>>(SquareCache<ESLandRef> {
-            .squX = squX,
-            .squY = squY,
-            .value = land,
-    });
-    return land;
-}
-
-ESFileRef ESFileContainer::getLandFile(int squX, int squY) {
-    if (fileRefCache.has_value() && fileRefCache.value().squX == squX && fileRefCache.value().squY == squY) {
-        return fileRefCache.value().value;
-    }
-
-    ESFileRef file = nullptr;
-    for (auto it = mFile.rbegin(); it != mFile.rend(); ++it) {
-        if ((*it)->landExists(squX, squY)) {
-            file = *it;
-            break;
-        }
-    }
-    fileRefCache = std::optional<SquareCache<ESFileRef>>(SquareCache<ESFileRef> {
-            .squX = squX,
-            .squY = squY,
-            .value = file,
-    });
-    return file;
-}
-
-std::set<GridId> ESFileContainer::getExteriorCellCoordinates() {
+std::set<GridId> ESFileContainer::getExteriorReferenceCellCoordinates() {
+    resolveExteriorReferences();
     std::set<GridId> result;
-    for (unsigned i = 0; i < mFile.size(); i++) {
-        const auto& coordinates = mFile[i]->getExteriorCellCoordinates();
-        result.insert(coordinates.begin(), coordinates.end());
+    for (const auto& [grid, refs] : *resolvedExteriorRefs) result.insert(grid);
+    return result;
+}
+
+ESFileContainer::CellInformation ESFileContainer::getCellInformation(int x, int y) const {
+    const auto found = cellInformationIndex.find(coordinateKey(x, y));
+    return found == cellInformationIndex.end() ? CellInformation{} : found->second;
+}
+
+std::vector<ESCellReference> ESFileContainer::getExteriorCellReferences(int x, int y) {
+    resolveExteriorReferences();
+    std::vector<ESCellReference> result;
+    const auto found = resolvedExteriorRefs->find(GridId(x, y));
+    if (found != resolvedExteriorRefs->end()) {
+        result.reserve(found->second.size());
+        for (const auto* ref : found->second) result.push_back(*ref);
     }
     return result;
 }
 
-ESLTexRef ESFileContainer::getLandTexture(float posX, float posY) {
+ESLandRef ESFileContainer::getLand(int squX, int squY) const {
+    const auto found = landIndex.find(coordinateKey(squX, squY));
+    return found == landIndex.end() ? nullptr : found->second.land;
+}
+
+ESFileRef ESFileContainer::getLandFile(int squX, int squY) const {
+    const auto found = landIndex.find(coordinateKey(squX, squY));
+    return found == landIndex.end() ? nullptr : found->second.file;
+}
+
+std::set<GridId> ESFileContainer::getExteriorCellCoordinates() const {
+    return exteriorCoordinates;
+}
+
+ESLTexRef ESFileContainer::getLandTexture(float posX, float posY) const {
     int cellX = (int) floor(posX / (float) CELL_SIZE);
     int cellY = (int) floor(posY / (float) CELL_SIZE);
 
@@ -111,12 +188,14 @@ ESLTexRef ESFileContainer::getLandTexture(float posX, float posY) {
     }
 
     const auto file = getLandFile(cellX, cellY);
-    assert(file != nullptr);
+    if (file == nullptr) {
+        throw std::runtime_error("Internal error: found LAND texture data but could not resolve the owning plugin for cell " + std::to_string(cellX) + ", " + std::to_string(cellY));
+    }
     return file->getLTex(ltexIdx - 1);
 }
 
 
-int ESFileContainer::getHeightAtVertex(int vertexX, int vertexY) {
+int ESFileContainer::getHeightAtVertex(int vertexX, int vertexY) const {
     int cellX = floor(vertexX / 64.0);
     int cellY = floor(vertexY / 64.0);
     auto land = getLand(cellX, cellY);
@@ -132,7 +211,7 @@ int ESFileContainer::getHeightAtVertex(int vertexX, int vertexY) {
     return land->getHeightData().value()[vertexOffsetX][vertexOffsetY];
 }
 
-float ESFileContainer::getHeightAt(float positionX, float positionY) {
+float ESFileContainer::getHeightAt(float positionX, float positionY) const {
     float vertexPositionX = positionX / 8192 * 64;
     float vertexPositionY = positionY / 8192 * 64;
 
@@ -164,9 +243,22 @@ float ESFileContainer::getHeightAt(float positionX, float positionY) {
 }
 
 
-Vector3 ESFileContainer::getAngleAt(float x, float y) {
+Vector3 ESFileContainer::getAngleAt(float x, float y) const {
     int vertexIndexX = ceil(x / 8192 * (64));
     int vertexIndexY = ceil(y / 8192 * (64));
+
+    // Grass candidates reuse the same 128-unit terrain square. Keep a small
+    // direct-mapped cache per thread, with no lifetime-owning references and
+    // fixed memory per worker independent of the loaded world's size.
+    struct AngleEntry {
+        uint64_t revision = 0;
+        uint64_t key = 0;
+        Vector3 angle{};
+    };
+    thread_local std::array<AngleEntry, 256> angles;
+    const uint64_t key = coordinateKey(vertexIndexX, vertexIndexY);
+    auto& cached = angles[CoordinateHash{}(key) % angles.size()];
+    if (cached.revision == terrainRevision && cached.key == key) return cached.angle;
 
     float vx[4] = {
             (float) getHeightAtVertex(vertexIndexX, vertexIndexY) * 8,
@@ -175,16 +267,13 @@ Vector3 ESFileContainer::getAngleAt(float x, float y) {
             (float) getHeightAtVertex(vertexIndexX - 1, vertexIndexY - 1) * 8,
     };
 
-    float vy[4] = {
-            (float) getHeightAtVertex(vertexIndexX, vertexIndexY) * 8,
-            (float) getHeightAtVertex(vertexIndexX - 1, vertexIndexY) * 8,
-            (float) getHeightAtVertex(vertexIndexX, vertexIndexY - 1) * 8,
-            (float) getHeightAtVertex(vertexIndexX - 1, vertexIndexY - 1) * 8,
-    };
-
-    return {
-            .x = -(atan((vx[0] - vx[1]) / 128) + atan((vx[2] - vx[3]) / 128)) / 2,
-            .y = (atan((vy[0] - vy[1]) / 128) + atan((vy[2] - vy[3]) / 128)) / 2,
+    // The previous vy array queried the same four vertices again. Reuse the
+    // identical float values without changing the subtraction/atan order.
+    const Vector3 result {
+            .x = static_cast<float>(-(atan((vx[0] - vx[1]) / 128) + atan((vx[2] - vx[3]) / 128)) / 2),
+            .y = static_cast<float>((atan((vx[0] - vx[2]) / 128) + atan((vx[1] - vx[3]) / 128)) / 2),
             .z = 0,
     };
+    cached = AngleEntry{terrainRevision, key, result};
+    return result;
 }
