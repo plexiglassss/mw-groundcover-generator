@@ -41,6 +41,7 @@ int doGenerate(const std::shared_ptr<spdlog::logger> logger, const vector<string
             ("plugin", po::value<vector<string>>()->required(), "Path to plugin(s)")
             ("output", po::value<string>()->required(), "Path to the output file")
             ("seed", po::value<unsigned>()->default_value(time(nullptr)), "Random seed")
+            ("openmw-config", po::value<string>(), "Optional OpenMW configuration for resource paths and groundcover input roles")
             ;
 
     po::variables_map vm;
@@ -70,6 +71,15 @@ int doGenerate(const std::shared_ptr<spdlog::logger> logger, const vector<string
         return 1;
     }
 
+    filesystem::path openMwConfig;
+    if (vm.count("openmw-config")) {
+        openMwConfig = filesystem::path(vm["openmw-config"].as<string>());
+        if (!filesystem::is_regular_file(openMwConfig)) {
+            cerr << openMwConfig.string() << " is not a readable OpenMW configuration file" << endl;
+            return 1;
+        }
+    }
+
     auto& pluginsStr = vm["plugin"].as<vector<string>>();
     vector<filesystem::path> plugins;
     plugins.reserve(pluginsStr.size());
@@ -89,7 +99,8 @@ int doGenerate(const std::shared_ptr<spdlog::logger> logger, const vector<string
             filesystem::path(vm["configuration"].as<string>()),
             plugins,
             filesystem::path(vm["output"].as<string>()),
-            vm["seed"].as<unsigned >()
+            vm["seed"].as<unsigned >(),
+            openMwConfig
     );
 
     try {

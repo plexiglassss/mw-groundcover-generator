@@ -690,13 +690,20 @@ void GUI::OnFixStart( wxCommandEvent& event ) {
         }
     }
 
+    // Snapshot imported roles for the worker. Filesystem identity checks can
+    // be slow on a large installation, so keep them inside WriteControl.
+    const auto groundcoverOnlyFiles = loadOrder->getGroundcoverOnlyFiles();
     launchWrite(FIX_WORKER_BASE_EVT_ID, [=, this] {
+            sendStatusUpdate(FIX_WORKER_BASE_EVT_ID, 0, "Selecting world plugins for position repair");
+            const auto worldFiles = selectWorldInputFiles(files, groundcoverOnlyFiles, {plugin, output}).worldFiles;
+            if (worldFiles.empty())
+                throw std::runtime_error("No world plugins are selected for terrain-based position repair.");
             PositionUpdater positionUpdater(
                     logger,
                     [&](int progress, const std::string& message) { return this->sendStatusUpdate(FIX_WORKER_BASE_EVT_ID, progress, message); },
                     [&](const std::string& message) { return this->sendSuccess(FIX_WORKER_BASE_EVT_ID, message); },
                     [&](const std::exception& exception) { return this->sendFailure(FIX_WORKER_BASE_EVT_ID, exception); },
-                    files,
+                    worldFiles,
                     plugin,
                     output
             );

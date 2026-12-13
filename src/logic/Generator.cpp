@@ -27,6 +27,10 @@
 #include "ParallelWork.h"
 #include "GenerationCache.h"
 #include "GenerationSnapshot.h"
+#include "GameConfiguration.h"
+#include "WorldInputs.h"
+#include "PlacementModels.h"
+#include "BlockerBaseCache.h"
 
 #include "math/Util.h"
 
@@ -763,7 +767,7 @@ void Generator::generateFromExisting(const fs::path& existingPlugin, const Regen
             std::throw_with_nested(std::runtime_error("Failed to load plugin " + existingPlugin.string()));
         }
 
-        doGenerate(esp, [this, regenerateOptions] (const Configuration& cfg, ESFileContainer& fc, const MutableEsp& esp,const GridId& g) { return this->hasCellBeenChanged(cfg, fc, esp, g, regenerateOptions); });
+        doGenerate(esp, [this, regenerateOptions] (const Configuration& cfg, ESFileContainer& fc, const MutableEsp& esp,const GridId& g) { return this->hasCellBeenChanged(cfg, fc, esp, g, regenerateOptions); }, existingPlugin);
     } catch (const WriteCancelled&) {
         throw;
     } catch (std::exception& e) {
@@ -774,7 +778,8 @@ void Generator::generateFromExisting(const fs::path& existingPlugin, const Regen
     }
 }
 
-void Generator::doGenerate(MutableEsp& esp, const std::function<bool(const Configuration& cfg, ESFileContainer&,const MutableEsp&,const GridId&)>& cellUpdatePredicate) {
+void Generator::doGenerate(MutableEsp& esp, const std::function<bool(const Configuration& cfg, ESFileContainer&,const MutableEsp&,const GridId&)>& cellUpdatePredicate,
+    const fs::path& separatelyLoadedTarget) {
     if (mFiles.size() == 0) {
         throw std::runtime_error("No files to process");
     }
@@ -796,23 +801,75 @@ void Generator::doGenerate(MutableEsp& esp, const std::function<bool(const Confi
     logConfiguration(configuration);
     finishStage("configuration");
 
+    // Use only the configuration explicitly associated with this operation.
+    // A manually supplied plugin list must not silently inherit filtering from
+    // some unrelated, automatically discovered OpenMW installation.
+    auto selectedConfigPath = mOpenMwConfigPath;
+    if (selectedConfigPath.empty() && configuration.lawnmowerEnabled && configuration.lawnmowerMeshClearance) {
+        selectedConfigPath = configuration.lawnmowerOpenMwConfig;
+        if (!selectedConfigPath.empty() && selectedConfigPath.is_relative())
+            selectedConfigPath = mIniLoc.parent_path() / selectedConfigPath;
+    }
+    std::optional<OpenMwConfig> selectedConfig;
+    if (!selectedConfigPath.empty()) {
+        std::ifstream probe(selectedConfigPath);
+        if (!fs::is_regular_file(selectedConfigPath) || !probe)
+            throw std::runtime_error("Cannot read selected OpenMW configuration: " + selectedConfigPath.string());
+        selectedConfig = loadOpenMwCfg(selectedConfigPath);
+    }
+    std::vector<fs::path> excludedTargets{mOut};
+    if (!separatelyLoadedTarget.empty()) excludedTargets.push_back(separatelyLoadedTarget);
+    const auto selectedInputs = selectWorldInputFiles(mFiles, selectedConfig ? &*selectedConfig : nullptr, excludedTargets);
+    if (selectedInputs.worldFiles.empty())
+        throw std::runtime_error("No world plugins remain after excluding groundcover and the output/target plugin. Select the game's content plugins.");
+    logger->info("World inputs: {} plugins; excluded {} groundcover-only inputs and {} output/target inputs from terrain and object indexing",
+        selectedInputs.worldFiles.size(), selectedInputs.excludedGroundcover.size(), selectedInputs.excludedOutputOrTarget.size());
+    for (const auto& path : selectedInputs.excludedGroundcover)
+        logger->info("Excluded groundcover world input: {}", path.string());
+    for (const auto& path : selectedInputs.excludedOutputOrTarget)
+        logger->info("Excluded output/target world input: {}", path.string());
+    const std::set<fs::path> worldPaths(selectedInputs.worldFiles.begin(), selectedInputs.worldFiles.end());
+    const std::set<fs::path> targetPaths(selectedInputs.excludedOutputOrTarget.begin(), selectedInputs.excludedOutputOrTarget.end());
+    bool needsPlacementMetadata = false;
+    if (configuration.lawnmowerEnabled && configuration.lawnmowerMeshClearance) {
+        for (const auto& entry : configuration) {
+            if (!entry.second.placeMeshesBehaviour) continue;
+            const auto inspect = [&](const auto& placements) {
+                for (const auto& placement : placements)
+                    if (std::holds_alternative<ObjectId>(placement.idOrMesh)) needsPlacementMetadata = true;
+            };
+            inspect(entry.second.placeMeshesBehaviour->placements);
+            for (const auto& patch : entry.second.placeMeshesBehaviour->patches) inspect(patch.placements);
+        }
+    }
+    StaticModelMetadataIndex placementModels;
+    finishStage("world input selection");
     int pluginProgress = 0;
     ESFileContainer fc = ESFileContainer();
     for (const auto& filePath: mFiles) {
         writeCheckpoint();
         std::string fileName = filePath.filename().string();
-
-        logger->info("Loading plugin: {}", filePath.string());
-        sendStatusUpdate(pluginProgress++ / (float)mFiles.size() * 100, "Loading: " + fileName);
+        const bool worldInput = worldPaths.contains(filePath);
+        if (!worldInput && !needsPlacementMetadata) { ++pluginProgress; continue; }
+        if (worldInput) logger->info("Loading plugin: {}", filePath.string());
+        else logger->info("Reading placement definitions only: {}", filePath.string());
+        sendStatusUpdate(pluginProgress++ / (float)mFiles.size() * 100,
+            (worldInput ? "Loading: " : "Reading placement definitions: ") + fileName);
         try {
-            fc.loadDataFile(filePath, configuration.lawnmowerEnabled && configuration.lawnmowerIgnoreOrganicPlants,
-                configuration.lawnmowerEnabled && configuration.lawnmowerMeshClearance,
-                configuration.lawnmowerEnabled && configuration.lawnmowerMeshClearance && configuration.lawnmowerArchitectureClearance);
+            if (worldInput) {
+                const auto file = fc.loadDataFile(filePath, configuration.lawnmowerEnabled && configuration.lawnmowerIgnoreOrganicPlants,
+                    needsPlacementMetadata || (configuration.lawnmowerEnabled && configuration.lawnmowerMeshClearance),
+                    configuration.lawnmowerEnabled && configuration.lawnmowerMeshClearance && configuration.lawnmowerArchitectureClearance);
+                if (needsPlacementMetadata) applyPlacementModels(*file, placementModels);
+            } else {
+                loadPlacementModels(filePath, placementModels);
+            }
         } catch (std::exception& e) {
             std::throw_with_nested(std::runtime_error("Failed to load plugin " + fileName));
         }
     }
     sendStatusUpdate(100, "Loaded all files");
+    finishStage("world plugin loading and placement definitions");
     if (configuration.lawnmowerEnabled) {
         const auto& stats = fc.getReferenceResolutionStats();
         logger->info("Lawnmower reference resolution: {} entries, {} superseded, {} deleted winners, {} moved winners, {} active references, {} invalid MAST slots kept isolated",
@@ -825,7 +882,7 @@ void Generator::doGenerate(MutableEsp& esp, const std::function<bool(const Confi
         logger->warn("Found {} object records with conflicting NAMEs. Only their recovered IDs are affected; unrelated valid organic-plant IDs remain eligible for exemption.", fc.getAmbiguousContainerMetadataCount());
     }
 
-    finishStage("plugin loading and reference resolution");
+    finishStage("exterior reference resolution");
     std::map<std::string, std::string> meshIdCache;
     std::map<GridId, std::vector<ObjectInstance>> placedInstances;
 
@@ -835,15 +892,10 @@ void Generator::doGenerate(MutableEsp& esp, const std::function<bool(const Confi
 
     std::unique_ptr<SolidAssets> solidAssets;
     if (configuration.lawnmowerEnabled && configuration.lawnmowerMeshClearance) {
-        auto configPath = mOpenMwConfigPath;
-        if (configPath.empty()) {
-            configPath = configuration.lawnmowerOpenMwConfig;
-            if (!configPath.empty() && configPath.is_relative()) configPath = mIniLoc.parent_path() / configPath;
-        }
         // An enabled feature must not silently run without its configured VFS.
         // The resolver reports missing/unsupported individual models, but an
         // unavailable OpenMW configuration is a generation failure.
-        solidAssets = std::make_unique<SolidAssets>(configPath, logger, sendStatusUpdate);
+        solidAssets = std::make_unique<SolidAssets>(selectedConfigPath, logger, sendStatusUpdate);
     }
 
     // Separate ID and mesh keys avoid allocating a prefixed string for every
@@ -857,7 +909,7 @@ void Generator::doGenerate(MutableEsp& esp, const std::function<bool(const Confi
         auto& cache = placementModelCaches[byId ? 1 : 0];
         const auto cached = cache.find(value);
         if (cached != cache.end()) return cached->second;
-        const std::string* modelPath = byId ? fc.getStaticModelPath(value) : &value;
+        const std::string* modelPath = byId ? placementModels.find(value) : &value;
         auto model = modelPath ? solidAssets->get(*modelPath) : nullptr;
         if (!model || !model->visualBounds.valid || !model->visualBoundsReliable) {
             const auto key = std::string(byId ? "id:" : "mesh:") + value;
@@ -911,38 +963,35 @@ void Generator::doGenerate(MutableEsp& esp, const std::function<bool(const Confi
     std::size_t genericExplicitReferences = 0;
     std::size_t footprintVisual = 0, footprintExplicit = 0, footprintFallback = 0;
     std::set<std::string> solidFallbackWarnings;
+    BlockerBaseCache blockerBaseCache;
+    const auto resolveBase = [&](const std::string& id) {
+        return resolveBlockerBase(configuration, solidAssets != nullptr, id,
+            [&](const std::string& name) { return fc.getStaticModelPath(name); },
+            [&](const std::string& name) { return fc.getDoorModelPath(name); },
+            [&](const std::string& name) { return fc.getContainerMetadata(name); },
+            [&](const std::string& path, bool visual, bool footprint) { return solidAssets->get(path, visual, footprint); });
+    };
     auto getLawnmowerBlockersForCell = [&](const GridId& cell) -> const std::vector<LawnmowerBlocker>& {
         auto cached = lawnmowerBlockerCache.find(cell);
         if (cached != lawnmowerBlockerCache.end()) return cached->second;
 
         std::vector<LawnmowerBlocker> blockers;
         if (configuration.lawnmowerEnabled) {
-            for (const auto& ref: fc.getExteriorCellReferences(cell.x, cell.y)) {
+            for (const auto* reference: fc.getExteriorCellReferenceView(cell.x, cell.y)) {
                 writeCheckpoint();
+                const auto& ref = *reference;
                 if (ref.name.empty() || !finiteReferencePosition(ref)) continue;
-                auto radius = getLawnmowerRadiusForRefId(ref.name);
-                const bool rock = isLawnmowerRockRefId(ref.name);
-                const auto* staticPath = solidAssets ? fc.getStaticModelPath(ref.name) : nullptr;
-                const bool footprint = configuration.lawnmowerStaticFootprint && staticPath
-                    && isLawnmowerFootprintStatic(ref.name, *staticPath);
-                if (!radius && staticPath && (rock || footprint)) radius = 400.0f;
-                if (!radius) continue;
-                if (configuration.lawnmowerIgnoreOrganicPlants
-                    && shouldIgnoreOrganicPlant(ref.name, fc.getContainerMetadata(ref.name))) {
+                const auto& base = blockerBaseCache.get(ref.name, resolveBase);
+                if (base.disposition == BlockerBaseProperties::Disposition::Skipped) continue;
+                if (base.disposition == BlockerBaseProperties::Disposition::OrganicPlant) {
                     ++ignoredOrganicPlantReferences;
                     continue;
                 }
-                const bool tree = isLawnmowerTreeRefId(ref.name);
-                const bool smallFlora = isLawnmowerSmallFloraRefId(ref.name);
-                float blockerRadius = tree ? configuration.lawnmowerTreeRadius : radius.value();
-                float patchPadding = tree ? configuration.lawnmowerTreePatchPadding : configuration.lawnmowerPatchPadding;
-                if (!tree && !isExplicitNoGrassRefId(ref.name))
-                    patchPadding = configuration.lawnmowerLegacyObjectPatchPadding.value_or(patchPadding);
-                if (smallFlora) {
-                    blockerRadius = configuration.lawnmowerSmallFloraRadius.value_or(blockerRadius);
-                    patchPadding = configuration.lawnmowerSmallFloraPatchPadding.value_or(patchPadding);
-                }
-                if (configuration.lawnmowerScaleDownVegetation && isLawnmowerVegetationRefId(ref.name)) {
+                const bool smallFlora = base.smallFlora;
+                const bool footprint = base.footprint;
+                float blockerRadius = base.radius;
+                float patchPadding = base.patchPadding;
+                if (base.scaleDownVegetation) {
                     const float clearanceScale = std::min(ref.scale, 1.0f);
                     blockerRadius *= clearanceScale;
                     patchPadding *= clearanceScale;
@@ -955,26 +1004,13 @@ void Generator::doGenerate(MutableEsp& esp, const std::function<bool(const Confi
                     .name = ref.name,
                     .smallFlora = smallFlora,
                 };
-                const auto* path = staticPath;
-                auto architecture = ArchitectureClearance::None;
-                if (solidAssets && configuration.lawnmowerArchitectureClearance && !tree && !rock && !smallFlora && !footprint) {
-                    const auto* doorPath = path ? nullptr : fc.getDoorModelPath(ref.name);
-                    if (doorPath) path = doorPath;
-                    architecture = getArchitectureClearance(ref.name, path ? *path : std::string(), doorPath != nullptr);
-                }
-                const bool genericExplicit = solidAssets && configuration.lawnmowerArchitectureClearance
-                    && !footprint && architecture == ArchitectureClearance::None && path
-                    && canUseGenericExplicitClearance(ref.name, *path);
-                if (genericExplicit) architecture = ArchitectureClearance::Surface;
-                if (solidAssets && (tree || rock || footprint || architecture != ArchitectureClearance::None) && !smallFlora) {
+                const auto* path = base.modelPath;
+                const auto architecture = base.architecture;
+                const bool genericExplicit = base.genericExplicit;
+                if (base.geometryCandidate) {
                     const bool isArchitecture = architecture != ArchitectureClearance::None;
-                    const bool allowVisual = footprint || (isArchitecture && !genericExplicit);
-                    auto model = path ? solidAssets->get(*path, allowVisual, footprint) : nullptr;
-                    // If combining visible and collision geometry exceeds parser limits,
-                    // retain supported explicit collision rather than regressing to a circle.
-                    if (footprint && !model) model = solidAssets->get(*path);
-                    if (model && (model->hasExplicitCollision || (allowVisual && model->usesVisualFallback)) && !model->collisionTriangles.empty()
-                        && model->collisionBounds.valid) {
+                    const auto& model = base.model;
+                    if (model) {
                         try {
                             blocker.transform = makeSolidTransform(
                                 {ref.position.x, ref.position.y, ref.position.z},
@@ -1682,7 +1718,12 @@ void Generator::doGenerate(MutableEsp& esp, const std::function<bool(const Confi
 
     esp.header.version = 1.3;
     esp.header.dependencies.clear();
+    // A groundcover-only master can still supply a configured ObjectId even
+    // though its terrain and references do not belong in the world index.
+    // Preserve selected master dependencies and their order; never depend on
+    // the output itself or a repair target loaded separately for this run.
     for (const auto& inputPath: mFiles) {
+        if (targetPaths.contains(inputPath)) continue;
         std::string extension = inputPath.filename().extension().string();
         boost::algorithm::to_lower(extension);
         if (extension == ".esm") {

@@ -1,5 +1,6 @@
 #include "logic/WriteControl.h"
 #include "FixPosition.h"
+#include "WorldInputs.h"
 
 PositionUpdater::PositionUpdater(std::shared_ptr<spdlog::logger> logger,
                                  std::function<void(int, std::string)> sendStatusUpdate,
@@ -29,13 +30,19 @@ void PositionUpdater::fix(bool operationIsDelete) {
 void PositionUpdater::doFix(bool operationIsDelete) {
     ESFileContainer fc = ESFileContainer();
 
+    // The repair target is loaded separately below. It must not also be parsed
+    // as world scenery, including when an output path is a filesystem alias.
+    const auto worldInputs = selectWorldInputFiles(inputFiles, nullptr, {exitingPlugin, outputPath});
+    if (worldInputs.worldFiles.empty())
+        throw std::runtime_error("No world plugins remain for terrain-based position repair.");
+
     int fileProgress = 0;
-    for (const auto& filePath: inputFiles) {
+    for (const auto& filePath: worldInputs.worldFiles) {
         writeCheckpoint();
         std::string fileName = filePath.filename().string();
 
         logger->info("Loading plugin: {}", filePath.string());
-        sendStatusUpdate(static_cast<int>(fileProgress++ / (float) inputFiles.size() * 100), "Loading: " + fileName);
+        sendStatusUpdate(static_cast<int>(fileProgress++ / (float) worldInputs.worldFiles.size() * 100), "Loading: " + fileName);
         try {
             fc.loadDataFile(filePath);
         } catch (std::exception& e) {

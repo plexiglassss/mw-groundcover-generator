@@ -7,13 +7,14 @@ a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
 suffix='.exe' if os.name=='nt' else ''
 def exe(name):return str((a.bin/(name+suffix)).resolve())
 commands=[]
-for name in ['UnicodePath','Architecture','Coverage','WriteControl','LayoutSeed','GeometryAcceleration','TerrainLookup','SolidAssetCache','GenerationCache','GenerationSnapshot','ParallelWork']:
+for name in ['UnicodePath','Architecture','Coverage','WriteControl','LayoutSeed','GeometryAcceleration','TerrainLookup','SolidAssetCache','GenerationCache','GenerationSnapshot','ParallelWork','WorldInputs','PlacementModels','EspReader','BlockerBaseCache']:
  commands.append((name,[exe('MWGroundcover'+name+'Test')]))
 script=Path(__file__).resolve().parent;smoke=exe('MWGroundcoverArchitectureSmoke')
 for name in ['architecture_generator_smoke','coverage_generator_smoke','static_footprint_smoke']:
  commands.append((name,[sys.executable,str(script/(name+'.py')),smoke]))
 commands.append(('incremental_generator_smoke',[sys.executable,str(script/'incremental_generator_smoke.py'),smoke,'--report',str((a.output/'incremental.json').resolve())]))
 if a.baseline:
+ commands.append(('startup_input_smoke',[sys.executable,str(script/'startup_input_smoke.py'),str(a.baseline.resolve()),smoke,'--report',str((a.output/'startup-input.json').resolve())]))
  commands.append(('performance_equivalence',[sys.executable,str(script/'performance_equivalence.py'),str(a.baseline.resolve()),smoke,'--report',str((a.output/'equivalence.json').resolve())]))
  commands.append(('clearance_bucket_regression',[sys.executable,str(script/'clearance_bucket_regression.py'),str(a.baseline.resolve()),smoke]))
  commands.append(('clearance_bucket_epsilon_regression',[sys.executable,str(script/'clearance_bucket_epsilon_regression.py'),str(a.baseline.resolve()),smoke,'--report',str((a.output/'clearance-epsilon.json').resolve())]))

@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <utility>
+#include "WorldInputs.h"
 
 namespace fs = std::filesystem;
 
@@ -24,11 +25,19 @@ struct Plugin {
 
 class LoadOrder {
     fs::path sourceConfig;
+    std::vector<fs::path> groundcoverOnlyFiles;
 public:
     // Keep the exact imported configuration with worker clones, so geometry
     // lookup resolves the same resource folders chosen by the user.
     const fs::path& getSourceConfig() const { return sourceConfig; }
     void setSourceConfig(fs::path path) { sourceConfig = std::move(path); }
+    const std::vector<fs::path>& getGroundcoverOnlyFiles() const { return groundcoverOnlyFiles; }
+    void setGroundcoverOnlyFiles(std::vector<fs::path> paths) { groundcoverOnlyFiles = std::move(paths); }
+    WorldInputSelection selectWorldInputs(const std::vector<fs::path>& excludedWorldFiles = {}) const {
+        std::vector<fs::path> inputs;
+        for (const auto& plugin : get()) inputs.push_back(plugin->path);
+        return selectWorldInputFiles(inputs, groundcoverOnlyFiles, excludedWorldFiles);
+    }
     virtual ~LoadOrder() { };
 
     virtual void insert(const std::vector<fs::path>& paths, const LoadOrderProgress& progress = {}) = 0;

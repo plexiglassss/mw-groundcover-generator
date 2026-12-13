@@ -11,6 +11,13 @@
 
 namespace fs = std::filesystem;
 
+namespace {
+std::string pluginFileName(const fs::path& path) {
+    const auto text=path.filename().u8string();
+    return {reinterpret_cast<const char*>(text.data()),text.size()};
+}
+}
+
 bool isEsp(const fs::path& path) {
     std::string extension = path.extension().string();
     boost::algorithm::to_lower(extension);
@@ -33,13 +40,14 @@ std::unique_ptr<LoadOrder> LastModifiedLoadOrder::clone() const {
     auto result = std::make_unique<LastModifiedLoadOrder>();
     for (const auto& item : loadOrder) result->loadOrder.push_back(std::make_unique<Plugin>(*item));
     result->setSourceConfig(getSourceConfig());
+    result->setGroundcoverOnlyFiles(getGroundcoverOnlyFiles());
     return result;
 }
 
 void LastModifiedLoadOrder::insert(const std::vector<fs::path>& paths, const LoadOrderProgress& progress) {
     std::size_t completed = 0;
     for (const auto &path: paths) {
-        std::string fileName = path.filename().string();
+        std::string fileName = pluginFileName(path);
         if (progress) progress(completed, paths.size(), "Reading plugin details: " + fileName);
 
         remove(fileName);
@@ -78,7 +86,7 @@ void LastModifiedLoadOrder::topologicalSortImpl(
     do {
         if (progress) progress(0, 0, "Sorting plugin dependencies");
         while (!queue.empty()) {
-            pluginsAdded.insert(queue.top().get()->path.filename().string());
+            pluginsAdded.insert(pluginFileName(queue.top().get()->path));
             newLoadOrder.push_back(std::move(const_cast<std::unique_ptr<Plugin>&>(queue.top())));
             queue.pop();
         }
@@ -107,7 +115,7 @@ void LastModifiedLoadOrder::topologicalSort(const LoadOrderProgress& progress) {
     std::set<std::string> allPluginNames;
     std::set<std::string> allDependencies;
     for (const auto &item: loadOrder) {
-        allPluginNames.insert(item->path.filename().string());
+        allPluginNames.insert(pluginFileName(item->path));
         allDependencies.insert(item->dependencies.begin(), item->dependencies.end());
     }
 
@@ -132,6 +140,7 @@ std::unique_ptr<LoadOrder> FixedLoadOrder::clone() const {
     auto result = std::make_unique<FixedLoadOrder>();
     for (const auto& item : loadOrder) result->loadOrder.push_back(std::make_unique<Plugin>(*item));
     result->setSourceConfig(getSourceConfig());
+    result->setGroundcoverOnlyFiles(getGroundcoverOnlyFiles());
     return result;
 }
 
@@ -142,7 +151,7 @@ void FixedLoadOrder::insert(const std::vector<fs::path> &paths, const LoadOrderP
 
     std::size_t completed = 0;
     for (const auto &path: paths) {
-        std::string fileName = path.filename().string();
+        std::string fileName = pluginFileName(path);
         if (progress) progress(completed, paths.size(), "Reading plugin details: " + fileName);
 
         loadOrder.push_back(std::make_unique<Plugin>(Plugin{

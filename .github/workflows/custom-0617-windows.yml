@@ -1,0 +1,147 @@
+name: Custom 0.6.17 Windows startup performance build
+on:
+  push:
+    branches: [build-0.6.17-startup-performance]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - '*Regression.cpp'
+      - 'CMakeLists.txt'
+      - 'vcpkg.json'
+      - '.github/workflows/custom-0617-windows.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+      - uses: lukka/get-cmake@latest
+      - name: Record matching source and commit before build gates
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifact,test-results | Out-Null
+          git archive --format=tar --output=artifact/MWGroundcoverGenerator-0.6.17-Source.tar HEAD src tests CMakeLists.txt vcpkg.json README.md CHANGELOG.md LICENCE.txt THIRD_PARTY_NOTICES.md ArchitectureClearanceRegression.cpp UnicodePathRegression.cpp .github/workflows/custom-0616-windows.yml .github/workflows/custom-0617-windows.yml
+          if ($LASTEXITCODE -ne 0) { throw 'Matching source archive failed' }
+          python -c "import lzma,pathlib; p=pathlib.Path('artifact/MWGroundcoverGenerator-0.6.17-Source.tar'); p.with_suffix('.tar.xz').write_bytes(lzma.compress(p.read_bytes(),preset=9)); p.unlink()"
+          if ($LASTEXITCODE -ne 0) { throw 'Source compression failed' }
+          git rev-parse HEAD | Out-File artifact/COMMIT.txt -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { throw 'Commit identity capture failed' }
+      - name: Install pinned vcpkg
+        shell: pwsh
+        run: |
+          $revision = '5cad485d1ddb649c8fa1022bf0b3908555e6e6ba'
+          git init vcpkg-current
+          git -C vcpkg-current remote add origin https://github.com/microsoft/vcpkg.git
+          git -C vcpkg-current fetch --depth=1 origin $revision
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg fetch failed' }
+          git -C vcpkg-current checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0 -or (git -C vcpkg-current rev-parse HEAD).Trim() -ne $revision) { throw 'vcpkg revision mismatch' }
+          & .\vcpkg-current\bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+          "VCPKG_ROOT=$((Resolve-Path vcpkg-current).Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Restore dependencies
+        id: dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            vcpkg-current/downloads
+            vcpkg-current/packages
+            build/vcpkg_installed
+          key: mwgc-0616-${{ runner.os }}-vcpkg-5cad485d-${{ hashFiles('vcpkg.json') }}
+          restore-keys: mwgc-0610-${{ runner.os }}-vcpkg-5cad485d-
+      - name: Configure current source
+        shell: pwsh
+        env:
+          VCPKG_BINARY_SOURCES: clear
+        run: |
+          cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static 2>&1 | Tee-Object -FilePath test-results/configure.log
+          if ($LASTEXITCODE -ne 0) { throw 'Configure failed' }
+      - name: Preserve built dependencies for follow-up builds
+        if: always() && steps.dependencies.outputs.cache-hit != 'true' && steps.dependencies.outputs.cache-primary-key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            vcpkg-current/downloads
+            vcpkg-current/packages
+            build/vcpkg_installed
+          key: ${{ steps.dependencies.outputs.cache-primary-key }}
+      - name: Build GUI, CLI and regression executables
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target MWGroundcoverGenerator MWGroundcoverGeneratorCLI MWGroundcoverUnicodePathTest MWGroundcoverArchitectureTest MWGroundcoverCoverageTest MWGroundcoverArchitectureSmoke MWGroundcoverWriteControlTest MWGroundcoverLayoutSeedTest MWGroundcoverGeometryAccelerationTest MWGroundcoverTerrainLookupTest MWGroundcoverSolidAssetCacheTest MWGroundcoverGenerationCacheTest MWGroundcoverGenerationSnapshotTest MWGroundcoverParallelWorkTest MWGroundcoverWorldInputsTest MWGroundcoverPlacementModelsTest MWGroundcoverEspReaderTest MWGroundcoverBlockerBaseCacheTest --parallel 3 2>&1 | Tee-Object -FilePath test-results/build.log
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+      - name: Download the exact successful 0.6.16 comparison source
+        uses: actions/download-artifact@v4
+        with:
+          # Artifact 16690454567 from the successful fb0a9cce Windows build.
+          name: MWGroundcoverGenerator-0.6.16-Windows-x64
+          run-id: 49147749375
+          github-token: ${{ github.token }}
+          path: baseline-artifact
+      - name: Build the previous generator for byte comparisons
+        shell: pwsh
+        run: |
+          $archive = 'baseline-artifact/MWGroundcoverGenerator-0.6.16-Source.tar.xz'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -ne 'a21a60f803c4f312bb7ce3706e7e474489665e1e00ee92faf0689bf28969770d') { throw '0.6.16 source identity mismatch' }
+          if ((Get-Content -Raw baseline-artifact/COMMIT.txt).Trim() -ne 'fb0a9cce79cf7a46f95d427327057d925c5cdeed') { throw '0.6.16 commit identity mismatch' }
+          New-Item -ItemType Directory -Force baseline-src | Out-Null
+          tar -xJf $archive -C baseline-src
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline extraction failed' }
+          $installed = (Resolve-Path build/vcpkg_installed).Path
+          cmake -S baseline-src -B baseline-build -A x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_INSTALLED_DIR="$installed" 2>&1 | Tee-Object -FilePath test-results/baseline-configure.log
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline configure failed' }
+          cmake --build baseline-build --config Release --target MWGroundcoverArchitectureSmoke --parallel 3 2>&1 | Tee-Object -FilePath test-results/baseline-build.log
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline build failed' }
+      - name: Run all correctness, output-equivalence and cache tests
+        shell: pwsh
+        run: |
+          python tests/run_performance_regressions.py build/Release --baseline baseline-build/Release/MWGroundcoverArchitectureSmoke.exe --output test-results 2>&1 | Tee-Object -FilePath test-results/regression-summary.log
+          if ($LASTEXITCODE -ne 0) { throw 'Regression suite failed' }
+          & build/Release/MWGroundcoverGeneratorCLI.exe --help 2>&1 | Tee-Object -FilePath test-results/cli-help.log
+          if ($LASTEXITCODE -ne 1) { throw 'Unexpected CLI help status' }
+          $global:LASTEXITCODE = 0
+      - name: Measure the release generator with exact output comparisons
+        shell: pwsh
+        run: |
+          python tests/performance_benchmark.py baseline-build/Release/MWGroundcoverArchitectureSmoke.exe build/Release/MWGroundcoverArchitectureSmoke.exe --report test-results/windows-benchmark.json 2>&1 | Tee-Object -FilePath test-results/windows-benchmark.log
+          if ($LASTEXITCODE -ne 0) { throw 'Release benchmark or output comparison failed' }
+      - name: Measure startup with a bounded synthetic reference set
+        shell: pwsh
+        run: |
+          python tests/startup_input_smoke.py baseline-build/Release/MWGroundcoverArchitectureSmoke.exe build/Release/MWGroundcoverArchitectureSmoke.exe --benchmark-references 200000 --report test-results/startup-benchmark.json 2>&1 | Tee-Object -FilePath test-results/startup-benchmark.log
+          if ($LASTEXITCODE -ne 0) { throw 'Startup benchmark or output comparison failed' }
+      - name: Package verified Windows binaries and matching source
+        shell: pwsh
+        run: |
+          Copy-Item build/Release/MWGroundcoverGenerator.exe artifact/
+          Copy-Item build/Release/MWGroundcoverGeneratorCLI.exe artifact/
+          New-Item -ItemType Directory -Force artifact/Dependency-Licences | Out-Null
+          Get-ChildItem build/vcpkg_installed/x64-windows-static/share -Directory | ForEach-Object {
+            $notice = Join-Path $_.FullName 'copyright'
+            if (Test-Path -LiteralPath $notice) { Copy-Item -LiteralPath $notice -Destination (Join-Path artifact/Dependency-Licences ($_.Name + '.txt')) }
+          }
+          Copy-Item test-results artifact/test-results -Recurse
+          Get-FileHash artifact/*.exe,artifact/*.xz -Algorithm SHA256 | Format-List | Out-File artifact/SHA256SUMS.txt -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MWGroundcoverGenerator-0.6.17-Windows-x64
+          path: artifact
+          if-no-files-found: error
+      - name: Retain test logs, executables and matching source if a gate fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MWGroundcoverGenerator-0.6.17-Failure-Logs
+          path: |
+            artifact
+            test-results
+            build/vcpkg-manifest-install.log
+            build/Release/*.exe
+            baseline-build/Release/*.exe
+            build/GenerationCacheVersion.h
+            build/CMakeCache.txt
+          if-no-files-found: ignore

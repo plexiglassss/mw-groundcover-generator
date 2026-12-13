@@ -8,6 +8,44 @@ functionality to update existing groundcover mods.
 
 The motivation for this tool was to enable groundcover mods in Morrowind
 
+## Custom 0.6.17 startup performance update
+
+Import your OpenMW configuration before generating. The generator now keeps
+`content=` world inputs separate from files registered only as `groundcover=`.
+An installed previous grass plugin remains available as a Regenerate or Fix
+target, but its millions of grass references are no longer loaded or indexed as
+world scenery. A file also registered as `content=` remains a world input.
+Roles follow the resolved file path; matching filenames alone never cause a
+file to be omitted. The current output and a separately loaded repair target
+are also excluded from world inputs by file identity.
+
+Placements configured by object ID can still use STAT definitions from excluded
+files, in the original input order. These definitions are read separately and
+cannot override terrain, CELL references or world collision metadata. Mesh-path
+placements skip excluded plugin payloads entirely. A manual plugin list retains
+its world-input meaning unless an OpenMW configuration is explicitly selected.
+CLI users can provide `--openmw-config path/to/openmw.cfg`. The existing INI
+setting `sLawnmowerOpenMWConfig` also supplies this context when mesh clearance
+is enabled; with that feature disabled, an unused resource-config setting
+remains ignored. Automatic asset-configuration discovery does not silently
+change input roles. Selected groundcover-only ESM dependencies are retained
+for object-ID placement definitions, while output/target self-dependencies are
+excluded.
+
+Object indexing also reuses classification and model lookup for repeated base
+IDs and reads the existing reference list without copying each cell's objects.
+The bounded cache is local to one generation. File reading avoids redundant
+seeks at already-consumed record boundaries while retaining checked limits.
+The log separates world loading, reference resolution and object indexing and
+records excluded input counts.
+
+Use the same paired INI. Density, supported static footprints, architecture
+clearance, seed behavior, reference winner order and Pause/Resume/Stop remain
+covered by the regression suite. Exact output is compared against 0.6.16 for
+unchanged world inputs; the deliberate exclusion of groundcover world data is
+compared against 0.6.16 world-only controls. Full installed-modlist timings and
+in-game appearance still require a run with the user's actual content.
+
 ## Custom 0.6.16 performance update
 
 This release retains the 0.6.15 placement settings and all earlier coverage,
@@ -87,11 +125,11 @@ The new config/classification test target is `MWGroundcoverCoverageTest`. It acc
 
 ### Custom Windows distribution
 
-This source archive matches the custom 0.6.16 Windows GUI/CLI package. It
+This source archive matches the custom 0.6.17 Windows GUI/CLI package. It
 includes the accepted coverage and final-position solid-footprint changes,
 Pause/Resume/Stop, and the performance update described above.
 The upstream release links below describe the original project; they are not
-the custom 0.6.16 download.
+the custom 0.6.17 download.
 
 Use the separately supplied ready Windows package to run the tool. To build
 locally, keep this archive's CMake files, source, tests and dependency manifest
@@ -122,7 +160,7 @@ Import from OpenMW before generating. The imported configuration path is retaine
 with the plugin list and used to resolve models. For a manual/CLI load order, set
 `sLawnmowerOpenMWConfig` to your actual `openmw.cfg`; a relative path is resolved
 beside the generation INI. With neither path supplied, the usual configuration
-locations are searched. An unavailable configuration stops generation with an
+locations are searched for asset resolution only. An unavailable configuration stops generation with an
 error instead of silently pretending mesh clearance ran.
 
 Recognized solid STAT trees and rocks use explicit collision geometry from their
@@ -167,8 +205,8 @@ Generate a fresh grass plugin to apply these changes; an unchanged-landscape
 "regenerate only changed cells" pass can leave old intersecting placements in
 place. Keep the same grass assets and use the paired INI. This release preserves
 the responsive 0.6.8 import UI, existing texture mappings, edge blending, density,
-flowers and saplings. Effective CELL reference override/deletion/move resolution
-remains an inherited limitation: stale reference positions may still overcut.
+flowers and saplings. Since 0.6.13, valid CELL reference overrides, deletions and
+paired cross-cell moves are resolved in load order as described above.
 Actual in-game appearance and performance must be checked on the user's build.
 
 ## Grass beneath organic plants (custom 0.6.7)

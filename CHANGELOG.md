@@ -1,3 +1,13 @@
+## 0.6.17 - Plugin loading and object indexing
+
+- Keep explicitly configured groundcover-only providers out of world plugin loading, exterior reference resolution and blocker indexing. Preserve files registered as both content and groundcover, resolved provider precedence, original input order, and manual-list semantics without an explicit OpenMW configuration. Use file identity for output and separately loaded Regenerate/Fix target exclusions.
+- Preserve excluded files for placement-only STAT lookup when object-ID placements need model bounds. Skip their CELL/LAND/LTEX payloads and isolate their metadata from world collision definitions. Reuse metadata from already loaded world files.
+- Cache repeated blocker-base classification and model resolution within a bounded generation-local cache. Reuse the ordered const reference view instead of copying all reference objects for each cell. Keep per-reference transforms, scales, warnings, counters and final clearance unchanged.
+- Avoid redundant reader seeks only at already-consumed record/subrecord boundaries. Preserve overread checks and seeks over unread payloads; compare malformed-input observations against 0.6.16.
+- Decode imported OpenMW paths as UTF-8 on Windows. Retain imported groundcover roles through load-order clones and keep those files available as repair targets. Add optional CLI `--openmw-config`.
+- Split startup log phases into input selection, world loading/placement definitions, and exterior reference resolution. Add input-role, placement-metadata, reader and blocker-cache regressions plus whole-generator controls for installed grass copies, metadata precedence, real rock clearance and Regenerate.
+- Keep the paired INI unchanged. Synthetic startup timings and isolated tests do not establish the runtime or appearance of the full installed modlist.
+
 ## 0.6.16 - Exact-output performance update
 
 - Cache weighted mesh distributions, patch shapes and zero-distance texture bans; avoid copying full INI rules and property trees in hot paths; retain mesh ID lookup results.

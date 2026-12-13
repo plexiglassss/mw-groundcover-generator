@@ -15,7 +15,7 @@ uint64_t ESFileContainer::nextTerrainRevision() {
     return next.fetch_add(1, std::memory_order_relaxed);
 }
 
-void ESFileContainer::loadDataFile(const std::filesystem::path &file, bool collectContainerMetadata, bool collectStaticModels,
+ESFileRef ESFileContainer::loadDataFile(const std::filesystem::path &file, bool collectContainerMetadata, bool collectStaticModels,
     bool collectDoorModels) {
     auto esFile = ESFileRef(new ESFile());
     esFile->loadFile(file, collectContainerMetadata, collectStaticModels, collectDoorModels);
@@ -47,6 +47,7 @@ void ESFileContainer::loadDataFile(const std::filesystem::path &file, bool colle
         if (cell->getCellName().has_value()) info.name = cell->getCellName();
         if (cell->getRegn().has_value()) info.region = cell->getRegn();
     }
+    return esFile;
 }
 
 void ESFileContainer::resolveExteriorReferences() {
@@ -133,14 +134,18 @@ ESFileContainer::CellInformation ESFileContainer::getCellInformation(int x, int 
 }
 
 std::vector<ESCellReference> ESFileContainer::getExteriorCellReferences(int x, int y) {
-    resolveExteriorReferences();
     std::vector<ESCellReference> result;
-    const auto found = resolvedExteriorRefs->find(GridId(x, y));
-    if (found != resolvedExteriorRefs->end()) {
-        result.reserve(found->second.size());
-        for (const auto* ref : found->second) result.push_back(*ref);
-    }
+    const auto& references = getExteriorCellReferenceView(x, y);
+    result.reserve(references.size());
+    for (const auto* ref : references) result.push_back(*ref);
     return result;
+}
+
+const std::vector<const ESCellReference*>& ESFileContainer::getExteriorCellReferenceView(int x, int y) {
+    resolveExteriorReferences();
+    static const std::vector<const ESCellReference*> empty;
+    const auto found = resolvedExteriorRefs->find(GridId(x, y));
+    return found == resolvedExteriorRefs->end() ? empty : found->second;
 }
 
 ESLandRef ESFileContainer::getLand(int squX, int squY) const {

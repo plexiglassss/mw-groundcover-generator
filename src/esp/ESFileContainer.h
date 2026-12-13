@@ -79,7 +79,7 @@ public:
     ESLandRef getLand(int squX, int squY) const;
     ESFileRef getLandFile(int squX, int squY) const;
 
-    void loadDataFile(const std::filesystem::path &file, bool collectContainerMetadata = false, bool collectStaticModels = false,
+    ESFileRef loadDataFile(const std::filesystem::path &file, bool collectContainerMetadata = false, bool collectStaticModels = false,
         bool collectDoorModels = false);
     const std::string* getDoorModelPath(const std::string& id) const { return mDoorModels.find(id); }
 
@@ -95,6 +95,10 @@ public:
     CellInformation getCellInformation(int x, int y) const;
 
     std::vector<ESCellReference> getExteriorCellReferences(int x, int y);
+    // Preserves the resolver's order without copying each reference/name.
+    // The view is valid until another load, a rebuild, or container destruction.
+    // Resolve during serial preparation; loading/first resolution is not concurrent.
+    const std::vector<const ESCellReference*>& getExteriorCellReferenceView(int x, int y);
 
     ESLTexRef getLandTexture(float posX, float posY) const;
 

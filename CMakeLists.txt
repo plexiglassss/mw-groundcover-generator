@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(MW_GROUNDCOVER_GENERATOR VERSION 0.6.16)
+project(MW_GROUNDCOVER_GENERATOR VERSION 0.6.17)
 
 set(Boost_USE_STATIC_LIBS ON)
 set(wxWidgets_USE_STATIC ON)
@@ -147,6 +147,29 @@ add_executable(MWGroundcoverGenerationSnapshotTest tests/GenerationSnapshotRegre
 target_compile_features(MWGroundcoverGenerationSnapshotTest PRIVATE cxx_std_20)
 target_link_libraries(MWGroundcoverGenerationSnapshotTest PRIVATE spdlog::spdlog_header_only xxHash::xxhash Threads::Threads)
 add_test(NAME GenerationSnapshotRegression COMMAND MWGroundcoverGenerationSnapshotTest)
+
+# Startup/input isolation and sequential reader regressions.
+add_executable(MWGroundcoverWorldInputsTest tests/WorldInputsRegression.cpp
+    src/logic/WorldInputs.cpp src/logic/GameConfiguration.cpp src/logic/LoadOrder.cpp src/logic/PluginImport.cpp
+    src/esp/EspReader.cpp src/esp/EspWriter.cpp)
+target_compile_features(MWGroundcoverWorldInputsTest PRIVATE cxx_std_20)
+target_link_libraries(MWGroundcoverWorldInputsTest PRIVATE spdlog::spdlog_header_only Threads::Threads)
+add_test(NAME WorldInputsRegression COMMAND MWGroundcoverWorldInputsTest)
+
+add_executable(MWGroundcoverPlacementModelsTest tests/PlacementModelsRegression.cpp ${esp_test_sources} src/math/Util.cpp)
+target_compile_features(MWGroundcoverPlacementModelsTest PRIVATE cxx_std_20)
+target_link_libraries(MWGroundcoverPlacementModelsTest PRIVATE spdlog::spdlog_header_only Threads::Threads)
+add_test(NAME PlacementModelsRegression COMMAND MWGroundcoverPlacementModelsTest)
+
+add_executable(MWGroundcoverEspReaderTest tests/EspReaderRegression.cpp src/esp/EspReader.cpp src/esp/EspWriter.cpp)
+target_compile_features(MWGroundcoverEspReaderTest PRIVATE cxx_std_20)
+target_link_libraries(MWGroundcoverEspReaderTest PRIVATE spdlog::spdlog_header_only Threads::Threads)
+add_test(NAME EspReaderRegression COMMAND MWGroundcoverEspReaderTest)
+
+add_executable(MWGroundcoverBlockerBaseCacheTest tests/BlockerBaseCacheRegression.cpp src/logic/Lawnmower.cpp src/esp/ContainerMetadata.cpp)
+target_compile_features(MWGroundcoverBlockerBaseCacheTest PRIVATE cxx_std_20)
+target_link_libraries(MWGroundcoverBlockerBaseCacheTest PRIVATE spdlog::spdlog_header_only Threads::Threads)
+add_test(NAME BlockerBaseCacheRegression COMMAND MWGroundcoverBlockerBaseCacheTest)
 
 # Persisted cell results are tied to the implementation that calculated them.
 FILE(GLOB_RECURSE generation_cache_inputs CONFIGURE_DEPENDS

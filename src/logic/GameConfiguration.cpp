@@ -13,6 +13,10 @@
 
 namespace fs = std::filesystem;
 
+fs::path openMwPathFromUtf8(std::string_view text) {
+    return fs::path(std::u8string(text.begin(), text.end()));
+}
+
 const std::set<std::string> SUPPORTED_EXTENSIONS = {
         ".esp", ".esm", ".owmaddon"
 };
@@ -79,7 +83,7 @@ OpenMwConfig loadOpenMwCfg(const std::filesystem::path& cfgPath) {
         } else if (line.find("data=") == 0) {
             auto value =  line.substr(std::string("data=").length());
             boost::trim_if(value, [](char c) { return c == '"'; });
-            dataPaths.push_back(value);
+            dataPaths.push_back(openMwPathFromUtf8(value));
         } else if (line.find("groundcover=") == 0) {
             groundCover.push_back(
                     line.substr(std::string("groundcover=").length())
@@ -116,8 +120,8 @@ std::vector<std::filesystem::path> resolveOpenMwPluginPaths(const OpenMwConfig& 
     for (const auto &pluginName: plugins) {
 
         for (auto dataPath = cfg.data.rbegin(); dataPath != cfg.data.rend(); ++dataPath) {
-            if (fs::exists(*dataPath / pluginName)) {
-                paths.push_back(*dataPath / pluginName);
+            if (fs::exists(*dataPath / openMwPathFromUtf8(pluginName))) {
+                paths.push_back(*dataPath / openMwPathFromUtf8(pluginName));
                 break;
             }
         }

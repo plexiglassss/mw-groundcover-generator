@@ -116,10 +116,13 @@ public:
         }
 
         SubRecordIterator& operator++() {
-            if (ifStream->tellg() > nextSubRecordStart) {
+            const auto position = ifStream->tellg();
+            if (position > nextSubRecordStart) {
                 throw std::runtime_error("ESP reader moved past the next subrecord start");
             }
-            ifStream->seekg(nextSubRecordStart);
+            // Fully consumed payloads are already at the next boundary. A
+            // redundant seek can discard the stream's read-ahead buffer.
+            if (position != nextSubRecordStart) ifStream->seekg(nextSubRecordStart);
             if (nextSubRecordStart < recordEnd) {
                 next();
             }
@@ -185,10 +188,11 @@ public:
         }
 
         RecordIterator& operator++() {
-            if (ifStream->tellg() > nextRecordStart) {
+            const auto position = ifStream->tellg();
+            if (position > nextRecordStart) {
                 throw std::runtime_error("ESP reader moved past the next record start");
             }
-            ifStream->seekg(nextRecordStart);
+            if (position != nextRecordStart) ifStream->seekg(nextRecordStart);
             next();
             return *this;
         }

@@ -136,28 +136,15 @@ PluginImportResult prepareOpenMwImport(const std::filesystem::path& configPath,
     const auto config = loadOpenMwCfg(path);
     checkCancelled(callbacks);
 
-    std::vector<std::string> plugins(config.content);
-    plugins.insert(plugins.end(), config.groundCover.begin(), config.groundCover.end());
-    std::vector<std::filesystem::path> paths;
-    // Preserve resolveOpenMwPluginPaths semantics: content before groundcover,
-    // later data directories win, and unresolved names are skipped. Checkpoints
-    // keep cancellation responsive without changing resolution or filtering.
-    for (std::size_t i = 0; i < plugins.size(); ++i) {
-        report(callbacks, i, plugins.size(), "Resolving plugin paths: " + plugins[i]);
-        for (auto data = config.data.rbegin(); data != config.data.rend(); ++data) {
-            checkCancelled(callbacks);
-            const auto candidate = *data / plugins[i];
-            if (std::filesystem::exists(candidate)) {
-                paths.push_back(candidate);
-                break;
-            }
-        }
-        report(callbacks, i + 1, plugins.size(), "Resolving plugin paths: " + plugins[i]);
-    }
-    paths = filterSupportedPlugins(paths);
+    // Keep every imported row available for choosing Regenerate/Fix targets,
+    // while retaining groundcover-only roles separately from world inputs.
+    const auto resolved = resolveOpenMwPluginInputs(config, loadOrderProgress(callbacks),
+        [&] { checkCancelled(callbacks); });
+    auto paths = filterSupportedPlugins(resolved.allFiles);
     report(callbacks, 0, paths.size(), "Reading imported plugin details");
     auto order = std::make_unique<FixedLoadOrder>();
     order->setSourceConfig(std::filesystem::absolute(path));
+    order->setGroundcoverOnlyFiles(filterSupportedPlugins(resolved.groundcoverOnlyFiles));
     order->insert(paths, loadOrderProgress(callbacks));
     checkCancelled(callbacks);
     PluginImportResult result;

@@ -100,7 +100,8 @@ class Generator {
 
     void logConfiguration(const Configuration&);
     bool hasCellBeenChanged(const Configuration& cfg, ESFileContainer&, const MutableEsp&, const GridId&, const RegenerateOptions&);
-    void doGenerate(MutableEsp& esp, const std::function<bool(const Configuration& cfg, ESFileContainer&,const MutableEsp&,const GridId&)>& cellUpdatePredicate);
+    void doGenerate(MutableEsp& esp, const std::function<bool(const Configuration& cfg, ESFileContainer&,const MutableEsp&,const GridId&)>& cellUpdatePredicate,
+        const fs::path& separatelyLoadedTarget = {});
 public:
 
     Generator(std::shared_ptr<spdlog::logger> logger,
