@@ -73,40 +73,46 @@ public:
         try {
             fs::create_directories(location);
             // Nonblocking cross-process writer exclusion protects publication
-            // and quota accounting. A directory timestamp invalidates the local
-            // quota snapshot after other writers' atomic renames/additions or
-            // user deletions. It is only an optimization for disk accounting;
-            // source identity and payload integrity never depend on mtimes.
+            // and the shared quota ledger. Directory timestamps are not reliable
+            // change tokens on every filesystem, especially on Windows.
             // If another process (or a crashed writer's stale lock) holds it,
             // skip this optional write; generation and existing reads continue.
             auto lockPath=location;
-            lockPath += ".mwgc-cell-write-lock"; // sibling: no spurious cache-directory mtime change
+            lockPath += ".mwgc-cell-write-lock";
             if(!fs::create_directory(lockPath)){++stats.busySkips;return false;}
             struct Cleanup {fs::path path;~Cleanup(){std::error_code ec;fs::remove_all(path,ec);}} lock{lockPath};
-            const auto directoryTime=fs::last_write_time(location);
-            if(!quotaTimestamp || *quotaTimestamp!=directoryTime) {
-                std::uint64_t used=0;
-                ++stats.quotaScans;
-                for(const auto& entry:fs::directory_iterator(location)) {
-                    writeCheckpoint();
-                    const auto rawName=entry.path().filename().u8string();
-                    const std::string name(reinterpret_cast<const char*>(rawName.data()),rawName.size());
-                    if(name.size()!=32+Suffix.size()||!name.ends_with(Suffix)||
-                        !std::all_of(name.begin(),name.begin()+32,[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');}))continue;
-                    if(!fs::is_regular_file(entry.symlink_status()))continue;
-                    const auto size=entry.file_size();
-                    if(size>diskLimit-used){used=diskLimit+1;break;}
-                    used+=size;
-                }
-                quotaBytes=used;quotaTimestamp=directoryTime;
-            }
-            const auto used=quotaBytes;
-            if(used>diskLimit){++stats.quotaSkips;return false;}
+            auto recorded=readQuota();
+            bool scanned=false;
+            std::uint64_t used=0;
+            const auto reconcile=[&] {
+                used=scanQuota();scanned=true;quotaInitialized=true;
+                quotaSkipsSinceScan=0;lastQuotaScan=std::chrono::steady_clock::now();
+            };
+            // Each new instance reconciles files left by older releases or
+            // external tools. Later cooperating writers share O(1) accounting.
+            if(!quotaInitialized||!recorded)reconcile();
+            else used=*recorded;
             const auto path=entryPath(key);
             std::error_code ec;const auto oldSize=fs::file_size(path,ec);
             const std::uint64_t existing=ec?0:oldSize;
             const std::uint64_t bytes=HeaderSize+key.size()+payload.size();
-            if(existing>used||bytes>diskLimit-(used-existing)){++stats.quotaSkips;return false;}
+            const auto fits=[&] {return existing<=used&&used-existing<=diskLimit&&bytes<=diskLimit-(used-existing);};
+            if(!fits()&&!scanned) {
+                // Reclaim external deletions before the first capacity refusal.
+                // An already-full cache rechecks at bounded intervals, instead
+                // of enumerating its entire directory for every generated cell.
+                ++quotaSkipsSinceScan;
+                if(!quotaFull||quotaSkipsSinceScan>=64||
+                    std::chrono::steady_clock::now()-lastQuotaScan>=std::chrono::seconds(5))reconcile();
+            }
+            if(!fits()) {
+                if(scanned)publishQuota(used);
+                quotaFull=true;++stats.quotaSkips;return false;
+            }
+            // Invalidate accounting BEFORE any checkpoint mutation. A failed or
+            // interrupted write leaves the ledger absent, so the next writer
+            // must reconcile actual files rather than trust an understated sum.
+            fs::remove(quotaPath());
             solid_model_cache::Writer header;
             header.bytes.insert(header.bytes.end(),Magic.begin(),Magic.end());header.u32(Schema);
             header.u64(key.size());header.u64(payload.size());header.hash(key);header.hash(payload);
@@ -125,8 +131,8 @@ public:
             emit(header.bytes);emit(key);emit(payload);out.close();
             if(!out)throw std::runtime_error("Cannot finish cell cache");
             writeCheckpoint();fs::rename(temporary,path);
-            quotaBytes=used-existing+bytes;
-            quotaTimestamp=fs::last_write_time(location);
+            publishQuota(used-existing+bytes);
+            quotaFull=false;quotaSkipsSinceScan=0;
             ++stats.writes;return true;
         } catch(const std::exception&) {++stats.writeFailures;return false;}
     }
@@ -138,8 +144,60 @@ private:
     const std::uint64_t diskLimit;
     std::filesystem::path location;
     Stats stats;
-    std::uint64_t quotaBytes=0;
-    std::optional<std::filesystem::file_time_type> quotaTimestamp;
+    bool quotaInitialized=false,quotaFull=false;
+    std::size_t quotaSkipsSinceScan=0;
+    std::chrono::steady_clock::time_point lastQuotaScan{};
+    inline static constexpr std::array<std::uint8_t,8> QuotaMagic{'M','W','G','C','Q','T','0','1'};
+    std::filesystem::path quotaPath() const {return location/".mwgc-cell-quota-v1";}
+    std::optional<std::uint64_t> readQuota() const {
+        try {
+            // Fixed-size data and checksum: missing, truncated or damaged
+            // accounting is a request to rescan, never a zero-byte estimate.
+            std::error_code ec;
+            const auto path=quotaPath();
+            if(!std::filesystem::is_regular_file(std::filesystem::symlink_status(path,ec))||ec||
+                std::filesystem::file_size(path,ec)!=32||ec)return std::nullopt;
+            std::ifstream input(path,std::ios::binary);
+            std::array<std::uint8_t,32> bytes{};
+            if(!input.read(reinterpret_cast<char*>(bytes.data()),bytes.size())||
+                input.peek()!=std::char_traits<char>::eof())return std::nullopt;
+            solid_model_cache::Reader reader{bytes};const auto magic=reader.take(QuotaMagic.size());
+            if(!std::equal(magic.begin(),magic.end(),QuotaMagic.begin()))return std::nullopt;
+            const auto used=reader.u64();const auto checksum=reader.hash();
+            if(!XXH128_isEqual(checksum,XXH3_128bits(bytes.data(),16)))return std::nullopt;
+            return used;
+        } catch(const std::exception&) {return std::nullopt;}
+    }
+    std::uint64_t scanQuota() {
+        namespace fs=std::filesystem;
+        std::uint64_t used=0;++stats.quotaScans;
+        for(const auto& entry:fs::directory_iterator(location)) {
+            writeCheckpoint();
+            const auto rawName=entry.path().filename().u8string();
+            const std::string name(reinterpret_cast<const char*>(rawName.data()),rawName.size());
+            if(name.size()!=32+Suffix.size()||!name.ends_with(Suffix)||
+                !std::all_of(name.begin(),name.begin()+32,[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');}))continue;
+            if(!fs::is_regular_file(entry.symlink_status()))continue;
+            const auto size=entry.file_size();
+            if(size>std::numeric_limits<std::uint64_t>::max()-used)return std::numeric_limits<std::uint64_t>::max();
+            used+=size;
+        }
+        return used;
+    }
+    void publishQuota(std::uint64_t used) const {
+        namespace fs=std::filesystem;
+        solid_model_cache::Writer record;
+        record.bytes.insert(record.bytes.end(),QuotaMagic.begin(),QuotaMagic.end());
+        record.u64(used);record.hash(record.bytes);
+        const auto temporary=location/".mwgc-cell-quota.tmp";
+        struct Cleanup {fs::path path;~Cleanup(){std::error_code ec;fs::remove_all(path,ec);}} cleanup{temporary};
+        std::ofstream output(temporary,std::ios::binary|std::ios::trunc);
+        if(!output||!output.write(reinterpret_cast<const char*>(record.bytes.data()),record.bytes.size()))
+            throw std::runtime_error("Cannot write cell quota ledger");
+        output.close();
+        if(!output)throw std::runtime_error("Cannot finish cell quota ledger");
+        fs::rename(temporary,quotaPath());
+    }
     std::filesystem::path entryPath(std::span<const std::uint8_t> key) const {
         return location/(solid_model_cache::digest(key)+std::string(Suffix));
     }

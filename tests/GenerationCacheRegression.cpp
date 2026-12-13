@@ -31,13 +31,89 @@ int main(){
             const auto p=c.load(key);require(p&&*p==payload&&c.statistics().hits==1,"cell checkpoint byte roundtrip");
         }
         {
-            GenerationCache c;auto key2=key;key2.push_back(1);
+            GenerationCache c(2*fs::file_size(path));auto key2=key;key2.back()^=1;
             require(c.store(key,payload)&&c.store(key2,payload)&&c.statistics().quotaScans==1,"serial quota accounting avoids repeated directory scans");
             const auto key2Path=dir/(solid_model_cache::digest(key2)+"-1.mwgc-cell");
+            const auto unchangedTime=fs::last_write_time(dir);
             fs::remove(key2Path);
-            require(c.store(key,payload)&&c.statistics().quotaScans==2,"external delete invalidates quota snapshot");
+            fs::last_write_time(dir,unchangedTime);
+            auto key3=key;key3.back()^=2;
+            require(c.store(key3,payload)&&c.statistics().quotaScans==2,"external delete frees capacity even when directory timestamp is unchanged");
+            require(c.load(key3)==std::optional(payload)&&!fs::exists(key2Path),"reclaimed capacity stores complete replacement checkpoint");
+            fs::remove(dir/(solid_model_cache::digest(key3)+"-1.mwgc-cell"));
         }
         const auto good=read(path);
+        {
+            const auto shared=root/"shared-quota";env("MWGC_CELL_CACHE_DIR",utf8(shared));
+            const auto ledger=shared/".mwgc-cell-quota-v1";
+            const auto entry=[&](const std::vector<std::uint8_t>& k){return shared/(solid_model_cache::digest(k)+"-1.mwgc-cell");};
+            auto key2=key;key2.back()^=1;auto key3=key;key3.back()^=2;
+            GenerationCache first(2*good.size()),second(2*good.size());
+            require(first.store(key,payload),"first writer initializes shared quota");
+            const auto unchangedTime=fs::last_write_time(shared);
+            require(second.store(key2,payload),"second writer publishes its checkpoint and shared accounting");
+            fs::last_write_time(shared,unchangedTime);
+            require(!first.store(key3,payload)&&first.statistics().quotaSkips==1,
+                "another writer's addition cannot be hidden by a frozen directory timestamp");
+            require(fs::file_size(entry(key))+fs::file_size(entry(key2))==2*good.size()&&!fs::exists(entry(key3)),
+                "independent writers do not overcommit the shared checkpoint budget");
+            GenerationCache small(good.size()-1);
+            require(!small.store(key,payload),"smaller-budget caller rejects oversized shared usage");
+            require(!first.store(key3,payload),"small-budget reconciliation cannot understate usage for a larger writer");
+            const auto beforeFullScans=first.statistics().quotaScans;
+            const auto beforeFullTime=std::chrono::steady_clock::now();
+            for(unsigned i=0;i<20;++i)require(!first.store(key3,payload),"full cache continues to refuse new checkpoints");
+            const auto elapsed=std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now()-beforeFullTime).count();
+            require(first.statistics().quotaScans-beforeFullScans<=1+static_cast<std::size_t>(elapsed/5),
+                "repeated full-cache writes use bounded reconciliation rather than scanning for every cell");
+            fs::remove(entry(key2));fs::last_write_time(shared,unchangedTime);
+            bool reclaimed=false;
+            for(unsigned i=0;i<64&&!reclaimed;++i)reclaimed=first.store(key3,payload);
+            require(reclaimed&&fs::file_size(entry(key))+fs::file_size(entry(key3))==2*good.size(),
+                "deletion from an already-full cache is reclaimed within bounded retries without timestamp change");
+            const auto validLedger=read(ledger);
+            require(validLedger.size()==32,"quota ledger has bounded fixed-size representation");
+            for(unsigned corruption=0;corruption<4;++corruption) {
+                auto broken=validLedger;
+                if(corruption==0)fs::remove(ledger);
+                else {
+                    if(corruption==1)broken[8]^=0xff;
+                    if(corruption==2)broken.resize(5);
+                    if(corruption==3)broken.push_back(0);
+                    write(ledger,broken);
+                }
+                const auto before=first.statistics().quotaScans;
+                require(!first.store(key2,payload)&&first.statistics().quotaScans==before+1,
+                    "missing, corrupt or partial ledger reconciles actual files before admitting writes");
+                require(read(ledger)==validLedger,"reconciliation repairs exact shared usage without losing checkpoints");
+            }
+            // Simulate a writer that published checkpoint bytes but could not
+            // publish its accounting record. Missing ledger must never mean zero.
+            fs::remove(ledger);write(entry(key2),good);
+            GenerationCache interrupted(2*good.size());
+            require(!interrupted.store(key,payload)&&interrupted.statistics().quotaScans==1,
+                "interrupted accounting includes every checkpoint already on disk");
+            fs::remove(entry(key2));fs::remove(entry(key3));
+            GenerationCache repaired(2*good.size());
+            fs::create_directory(shared/".mwgc-cell-checkpoint.tmp");
+            require(!repaired.store(key2,payload)&&repaired.statistics().writeFailures==1&&!fs::exists(ledger),
+                "failed checkpoint publication invalidates previous quota ledger");
+            require(repaired.store(key2,payload)&&repaired.statistics().quotaScans==2,
+                "write following failure reconciles and rebuilds the ledger");
+            require(!repaired.store(key3,payload),"recovered accounting still enforces shared budget");
+            fs::remove(entry(key2));
+            GenerationCache lateFailure(2*good.size());
+            fs::create_directory(shared/".mwgc-cell-quota.tmp");
+            require(!lateFailure.store(key3,payload)&&lateFailure.statistics().writeFailures==1,
+                "ledger publication failure after checkpoint rename is reported");
+            require(lateFailure.load(key3)==std::optional(payload)&&!fs::exists(ledger),
+                "checkpoint remains readable after ledger publication failure and accounting stays invalidated");
+            require(!fs::exists(root/"shared-quota.mwgc-cell-write-lock"),
+                "post-publication accounting failure releases writer lock");
+            require(!lateFailure.store(key2,payload)&&lateFailure.statistics().quotaScans==2&&lateFailure.statistics().quotaSkips==1,
+                "next write after ledger publication failure reconciles and enforces actual capacity");
+            env("MWGC_CELL_CACHE_DIR",utf8(dir));
+        }
         {
             GenerationCache c;const auto p=c.load(key);require(p&&*p==payload,"new process object reuses checkpoint");
             auto changed=key;changed.back()++;require(!c.load(changed),"changed exact dependency key misses");
