@@ -16,6 +16,7 @@ commands.append(('incremental_generator_smoke',[sys.executable,str(script/'incre
 if a.baseline:
  commands.append(('performance_equivalence',[sys.executable,str(script/'performance_equivalence.py'),str(a.baseline.resolve()),smoke,'--report',str((a.output/'equivalence.json').resolve())]))
  commands.append(('clearance_bucket_regression',[sys.executable,str(script/'clearance_bucket_regression.py'),str(a.baseline.resolve()),smoke]))
+ commands.append(('clearance_bucket_epsilon_regression',[sys.executable,str(script/'clearance_bucket_epsilon_regression.py'),str(a.baseline.resolve()),smoke,'--report',str((a.output/'clearance-epsilon.json').resolve())]))
 results=[]
 for name,argv in commands:
  start=time.perf_counter();env=dict(os.environ);env['MWGC_DISABLE_MODEL_CACHE']='1';env['MWGC_DISABLE_CELL_CACHE']='1'

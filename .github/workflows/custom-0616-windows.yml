@@ -51,7 +51,7 @@ jobs:
           cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static
           if ($LASTEXITCODE -ne 0) { throw 'Configure failed' }
       - name: Preserve built dependencies for follow-up builds
-        if: steps.dependencies.outputs.cache-hit != 'true'
+        if: always() && steps.dependencies.outputs.cache-hit != 'true' && steps.dependencies.outputs.cache-primary-key != ''
         uses: actions/cache/save@v4
         with:
           path: |
@@ -92,6 +92,11 @@ jobs:
           & build/Release/MWGroundcoverGeneratorCLI.exe --help
           if ($LASTEXITCODE -ne 1) { throw 'Unexpected CLI help status' }
           $global:LASTEXITCODE = 0
+      - name: Measure the release generator with exact output comparisons
+        shell: pwsh
+        run: |
+          python tests/performance_benchmark.py baseline-build/Release/MWGroundcoverArchitectureSmoke.exe build/Release/MWGroundcoverArchitectureSmoke.exe --report test-results/windows-benchmark.json
+          if ($LASTEXITCODE -ne 0) { throw 'Release benchmark or output comparison failed' }
       - name: Package verified Windows binaries and matching source
         shell: pwsh
         run: |

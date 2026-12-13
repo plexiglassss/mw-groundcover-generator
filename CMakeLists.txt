@@ -106,8 +106,8 @@ target_link_libraries(MWGroundcoverWriteControlTest PRIVATE Threads::Threads)
 add_test(NAME WriteControlRegression COMMAND MWGroundcoverWriteControlTest)
 
 # Exact-output performance regressions (no game assets required).
-target_link_libraries(MWGroundcoverGenerator PRIVATE Threads::Threads)
-target_link_libraries(MWGroundcoverGeneratorCLI PRIVATE Threads::Threads)
+target_link_libraries(MWGroundcoverGenerator Threads::Threads)
+target_link_libraries(MWGroundcoverGeneratorCLI Threads::Threads)
 
 add_executable(MWGroundcoverGeometryAccelerationTest tests/GeometryAccelerationRegression.cpp src/logic/SolidGeometry.cpp)
 target_compile_features(MWGroundcoverGeometryAccelerationTest PRIVATE cxx_std_20)
@@ -146,7 +146,7 @@ FILE(GLOB_RECURSE generation_cache_inputs CONFIGURE_DEPENDS
 list(APPEND generation_cache_inputs "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" "${CMAKE_CURRENT_SOURCE_DIR}/vcpkg.json")
 list(SORT generation_cache_inputs)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${generation_cache_inputs})
-set(generation_cache_build_material "${PROJECT_VERSION}|${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}|${Boost_VERSION}|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_RELEASE}")
+set(generation_cache_build_material "${PROJECT_VERSION}|${CMAKE_SYSTEM_NAME}|${CMAKE_SYSTEM_PROCESSOR}|${CMAKE_SIZEOF_VOID_P}|${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}|${Boost_VERSION}|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_RELEASE}")
 foreach(input IN LISTS generation_cache_inputs)
     file(SHA256 "${input}" input_sha256)
     file(RELATIVE_PATH input_name "${CMAKE_CURRENT_SOURCE_DIR}" "${input}")

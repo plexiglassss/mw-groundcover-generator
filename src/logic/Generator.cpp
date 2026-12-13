@@ -111,6 +111,48 @@ static SolidBounds expandHorizontalBounds(SolidBounds bounds, float margin) {
     return bounds;
 }
 
+static SolidBounds clearanceBucketBounds(const LawnmowerBlocker& blocker, float rootReach, float margin) {
+    auto bounds = blocker.model ? expandHorizontalBounds(blocker.worldBounds, rootReach + margin)
+                                : blocker.influenceBounds;
+    const float reach = blocker.model ? rootReach : blocker.radius;
+    const auto source = blocker.model ? blocker.worldBounds
+        : SolidBounds{{blocker.x, blocker.y, 0}, {blocker.x, blocker.y, 0}, true};
+    const auto padAxis = [&](float& low, float& high, float sourceLow, float sourceHigh, float reference) {
+        // Existing uncertain bounds are deliberately kept uncertain so that
+        // the shortlist includes them and the original narrow phase decides.
+        if (!std::isfinite(low) || !std::isfinite(high) || low > high) return;
+        // SolidGeometry's bounds/SAT checks admit 1e-6 of surface contact.
+        // A single nextafter near zero is much smaller and could prune that
+        // contact. Also cover float addition/subtraction error using the
+        // ORIGINAL magnitudes: an expanded endpoint may have cancelled to
+        // zero and no longer reveals the precision of its operands.
+        constexpr double overlapTolerance = 1e-6;
+        const double magnitude = std::max({1.0, std::abs(static_cast<double>(sourceLow)),
+            std::abs(static_cast<double>(sourceHigh)), std::abs(static_cast<double>(reference))})
+            + std::abs(static_cast<double>(reach)) + std::abs(static_cast<double>(margin));
+        const double padding = overlapTolerance + 8.0 * std::numeric_limits<float>::epsilon() * magnitude;
+        const float infinity = std::numeric_limits<float>::infinity();
+        if (!std::isfinite(padding)) {
+            low = -infinity; high = infinity;
+            return;
+        }
+        const auto outward = [&](double value, bool lower) {
+            // Guard the conversion itself at extreme finite inputs. Infinity
+            // makes this optional index conservative; it is never passed to
+            // the unchanged collision tests as a placement envelope.
+            constexpr double limit = std::numeric_limits<float>::max();
+            if (value < -limit) return -infinity;
+            if (value > limit) return infinity;
+            return std::nextafter(static_cast<float>(value), lower ? -infinity : infinity);
+        };
+        low = outward(static_cast<double>(low) - padding, true);
+        high = outward(static_cast<double>(high) + padding, false);
+    };
+    padAxis(bounds.min.x, bounds.max.x, source.min.x, source.max.x, blocker.x);
+    padAxis(bounds.min.y, bounds.max.y, source.min.y, source.max.y, blocker.y);
+    return bounds;
+}
+
 static float maximumRotatedReach(const SolidBounds& bounds, float scale) {
     // A sphere around the model origin contains every possible generated
     // rotation, including terrain alignment and offset mesh geometry.
@@ -990,7 +1032,7 @@ void Generator::doGenerate(MutableEsp& esp, const std::function<bool(const Confi
                 // Final grass envelopes use only their root width in XY; visual
                 // mesh bounds contribute Z. Keep the older CELL shortlist intact,
                 // but use the actual maximum root reach for safe subcell pruning.
-                blocker.bucketBounds = blocker.model ? expandHorizontalBounds(blocker.worldBounds, maximumRootReach + indexMargin) : blocker.influenceBounds;
+                blocker.bucketBounds = clearanceBucketBounds(blocker, maximumRootReach, indexMargin);
                 blockers.push_back(std::move(blocker));
             }
         }
